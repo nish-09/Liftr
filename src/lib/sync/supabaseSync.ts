@@ -5,6 +5,7 @@ import {
   removeSyncOperation,
 } from "@/lib/offline/db";
 import { flushNutritionOfflineOperation } from "@/lib/sync/nutritionSync";
+import { flushRoutineOfflineOperation } from "@/lib/sync/routineSync";
 import {
   WorkoutPlanItem,
   WorkoutSessionItem,
@@ -48,6 +49,8 @@ export async function syncWorkoutPlanToSupabase(plan: WorkoutPlanItem): Promise<
         name: plan.name,
         description: plan.description || "",
         phase_id: plan.phaseId ? ensureUUID(plan.phaseId) : null,
+        warmup_routine_id: plan.warmupRoutineId ? ensureUUID(plan.warmupRoutineId) : null,
+        mobility_routine_id: plan.mobilityRoutineId ? ensureUUID(plan.mobilityRoutineId) : null,
         is_active: plan.isActive,
         updated_at: new Date().toISOString(),
       },
@@ -71,6 +74,8 @@ export async function syncWorkoutPlanToSupabase(plan: WorkoutPlanItem): Promise<
           day_number: day.dayNumber,
           name: day.name,
           notes: day.notes || null,
+          warmup_routine_id: day.warmupRoutineId ? ensureUUID(day.warmupRoutineId) : null,
+          mobility_routine_id: day.mobilityRoutineId ? ensureUUID(day.mobilityRoutineId) : null,
         },
         { onConflict: "id" }
       );
@@ -178,6 +183,9 @@ export async function syncWorkoutSessionToSupabase(session: WorkoutSessionItem):
       current_segment_started_at: session.currentSegmentStartedAt ?? null,
       paused_at: session.pausedAt ?? null,
       status: dbStatus,
+      current_stage: session.currentStage || "warmup",
+      warmup_routine_id: session.warmupRoutineId ? ensureUUID(session.warmupRoutineId) : null,
+      mobility_routine_id: session.mobilityRoutineId ? ensureUUID(session.mobilityRoutineId) : null,
       notes: session.notes || null,
       total_volume: session.totalVolume || 0,
       idempotency_key: session.idempotencyKey || `sess_${sessionId}`,
@@ -249,6 +257,115 @@ export async function syncWorkoutSessionToSupabase(session: WorkoutSessionItem):
         },
         { onConflict: "id" }
       );
+    }
+  }
+
+  // 3. Upsert workout_session_sections, workout_section_exercises & workout_section_set_logs
+  if (session.sections && session.sections.length > 0) {
+    for (const section of session.sections) {
+      const sectionId = ensureUUID(section.id);
+      const { error: secErr } = await supabase.from("workout_session_sections").upsert(
+        {
+          id: sectionId,
+          session_id: sessionId,
+          section_type: section.sectionType,
+          routine_id: section.routineId ? ensureUUID(section.routineId) : null,
+          routine_name: section.routineName || null,
+          status: section.status,
+          started_at: section.startedAt || null,
+          completed_at: section.completedAt || null,
+          skipped_at: section.skippedAt || null,
+          skip_reason: section.skipReason || null,
+          accumulated_elapsed_ms: Math.max(0, Math.round(section.accumulatedElapsedMs ?? 0)),
+          current_segment_started_at:
+            section.currentSegmentStartedAt !== null &&
+            section.currentSegmentStartedAt !== undefined
+              ? String(section.currentSegmentStartedAt)
+              : null,
+          duration_seconds: Math.max(0, Math.round(section.durationSeconds ?? 0)),
+          updated_at: updatedIso,
+        },
+        { onConflict: "session_id,section_type" }
+      );
+
+      if (secErr) {
+        console.error("Failed to sync workout_session_section:", secErr);
+        continue;
+      }
+
+      if (section.sectionType === "main") continue;
+
+      const { data: existingSecEx } = await supabase
+        .from("workout_section_exercises")
+        .select("id")
+        .eq("section_id", sectionId);
+      const keepSecExIds = new Set(section.exercises.map((ex) => ensureUUID(ex.id)));
+      const staleSecExIds = (existingSecEx || [])
+        .map((r) => String(r.id))
+        .filter((id) => !keepSecExIds.has(id));
+      if (staleSecExIds.length > 0) {
+        await supabase.from("workout_section_exercises").delete().in("id", staleSecExIds);
+      }
+
+      for (let i = 0; i < section.exercises.length; i++) {
+        const secEx = section.exercises[i];
+        const secExId = ensureUUID(secEx.id);
+        const { error: exErr } = await supabase.from("workout_section_exercises").upsert(
+          {
+            id: secExId,
+            section_id: sectionId,
+            session_id: sessionId,
+            prep_exercise_id: secEx.prepExerciseId ? ensureUUID(secEx.prepExerciseId) : null,
+            exercise_name: secEx.exerciseName,
+            section_type: secEx.sectionType,
+            warmup_category: secEx.warmupCategory ?? null,
+            body_region: secEx.bodyRegion || "full_body",
+            tracking_type: secEx.trackingType || "reps",
+            loading_type: secEx.loadingType || "bodyweight",
+            is_unilateral: Boolean(secEx.isUnilateral),
+            order_index: i,
+            is_skipped: Boolean(secEx.isSkipped),
+            is_completed: Boolean(secEx.isCompleted),
+            notes: secEx.notes || null,
+          },
+          { onConflict: "id" }
+        );
+
+        if (exErr) {
+          console.error("Failed to sync workout_section_exercise:", exErr);
+          continue;
+        }
+
+        for (const sLog of secEx.sets) {
+          const sLogId = ensureUUID(sLog.id);
+          await supabase.from("workout_section_set_logs").upsert(
+            {
+              id: sLogId,
+              section_exercise_id: secExId,
+              session_id: sessionId,
+              user_id: user.id,
+              set_number: sLog.setNumber,
+              side: sLog.side || "none",
+              weight: sLog.weight ?? null,
+              reps: sLog.reps ?? null,
+              duration_seconds: sLog.durationSeconds ?? null,
+              target_reps: sLog.targetReps ?? null,
+              target_duration_seconds: sLog.targetDurationSeconds ?? null,
+              target_weight: sLog.targetWeight ?? null,
+              is_completed: Boolean(sLog.isCompleted),
+              is_skipped: Boolean(sLog.isSkipped),
+              completed_at: sLog.completedAt || null,
+              timer_started_at:
+                sLog.timerStartedAt !== null && sLog.timerStartedAt !== undefined
+                  ? String(sLog.timerStartedAt)
+                  : null,
+              accumulated_duration_ms: Math.max(0, Math.round(sLog.accumulatedDurationMs ?? 0)),
+              is_timer_running: Boolean(sLog.isTimerRunning),
+            },
+            { onConflict: "id" }
+          );
+        }
+      }
     }
   }
 
@@ -543,6 +660,13 @@ export async function flushOfflineSyncQueue(expectedUserId: string): Promise<num
         ok = await syncWeightLogToSupabase(op.payload as WeightLogItem);
       } else if (op.entityType === "measurement") {
         ok = await syncMeasurementToSupabase(op.payload as BodyMeasurementItem);
+      } else if (
+        op.entityType === "prep_exercise" ||
+        op.entityType === "prep_exercise_delete" ||
+        op.entityType === "workout_routine" ||
+        op.entityType === "workout_routine_delete"
+      ) {
+        ok = await flushRoutineOfflineOperation(op);
       } else {
         ok = await flushNutritionOfflineOperation(op);
       }

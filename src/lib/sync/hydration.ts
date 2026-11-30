@@ -8,8 +8,14 @@ import { usePreferencesStore } from "@/stores/usePreferencesStore";
 import { useNutritionStore } from "@/stores/useNutritionStore";
 import { useWaterStore } from "@/stores/useWaterStore";
 import { useActivityStore } from "@/stores/useActivityStore";
+import { useRoutineStore } from "@/stores/useRoutineStore";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
 import { DEFAULT_VERIFIED_FOODS } from "@/lib/constants/defaultFoods";
+import {
+  DEFAULT_SYSTEM_PREP_EXERCISES,
+  DEFAULT_SYSTEM_ROUTINES,
+  SYSTEM_ROUTINE_IDS,
+} from "@/lib/constants/defaultRoutines";
 import { getLocalDateString, shiftLocalDate } from "@/lib/nutrition/dates";
 import { flushOfflineSyncQueue, syncWorkoutSessionToSupabase } from "@/lib/sync/supabaseSync";
 import {
@@ -47,6 +53,13 @@ import {
   StepSource,
   ActivityLogItem,
   ActivityType,
+  PrepExerciseItem,
+  WorkoutRoutine,
+  WorkoutRoutineExercise,
+  WorkoutSessionSection,
+  WorkoutSectionExercise,
+  WorkoutSectionSetLog,
+  WorkoutStage,
 } from "@/types";
 
 export type HydrationErrorType = "network" | "auth" | "timeout" | "unknown";
@@ -77,6 +90,9 @@ const WORKOUT_SESSION_SELECT = `
   current_segment_started_at,
   paused_at,
   status,
+  current_stage,
+  warmup_routine_id,
+  mobility_routine_id,
   notes,
   total_volume,
   idempotency_key,
@@ -105,6 +121,55 @@ const WORKOUT_SESSION_SELECT = `
       target_weight,
       target_reps,
       notes
+    )
+  ),
+  workout_session_sections (
+    id,
+    session_id,
+    section_type,
+    routine_id,
+    routine_name,
+    status,
+    started_at,
+    completed_at,
+    skipped_at,
+    skip_reason,
+    accumulated_elapsed_ms,
+    current_segment_started_at,
+    duration_seconds,
+    workout_section_exercises (
+      id,
+      section_id,
+      prep_exercise_id,
+      exercise_name,
+      section_type,
+      warmup_category,
+      body_region,
+      tracking_type,
+      loading_type,
+      is_unilateral,
+      order_index,
+      is_skipped,
+      is_completed,
+      notes,
+      workout_section_set_logs (
+        id,
+        section_exercise_id,
+        set_number,
+        side,
+        weight,
+        reps,
+        duration_seconds,
+        target_reps,
+        target_duration_seconds,
+        target_weight,
+        is_completed,
+        is_skipped,
+        completed_at,
+        timer_started_at,
+        accumulated_duration_ms,
+        is_timer_running
+      )
     )
   )
 `;
@@ -278,6 +343,8 @@ async function performHydration(userId: string): Promise<HydrationResult> {
       waterTargetsRes,
       stepLogsRes,
       activityLogsRes,
+      prepExercisesRes,
+      routinesRes,
     ] = await withTimeout(
       Promise.all([
         supabase.from("user_preferences").select("*").eq("user_id", userId).maybeSingle(),
@@ -301,6 +368,8 @@ async function performHydration(userId: string): Promise<HydrationResult> {
             name,
             description,
             phase_id,
+            warmup_routine_id,
+            mobility_routine_id,
             is_active,
             created_at,
             updated_at,
@@ -309,6 +378,8 @@ async function performHydration(userId: string): Promise<HydrationResult> {
               day_number,
               name,
               notes,
+              warmup_routine_id,
+              mobility_routine_id,
               plan_exercises (
                 id,
                 exercise_id,
@@ -428,6 +499,18 @@ async function performHydration(userId: string): Promise<HydrationResult> {
           .eq("user_id", userId)
           .gte("activity_date", ninetyDaysAgoDate)
           .order("activity_date", { ascending: false }),
+        supabase
+          .from("prep_exercises")
+          .select("*")
+          .or(`is_system.eq.true,user_id.eq.${userId}`),
+        supabase
+          .from("workout_routines")
+          .select(`
+            *,
+            workout_routine_exercises (*)
+          `)
+          .or(`is_system.eq.true,user_id.eq.${userId}`)
+          .order("created_at", { ascending: false }),
       ]),
       HYDRATION_TIMEOUT_MS
     );
@@ -448,7 +531,9 @@ async function performHydration(userId: string): Promise<HydrationResult> {
       waterLogsRes.error ||
       waterTargetsRes.error ||
       stepLogsRes.error ||
-      activityLogsRes.error;
+      activityLogsRes.error ||
+      prepExercisesRes.error ||
+      routinesRes.error;
 
     if (firstQueryError) {
       throw new Error(firstQueryError.message || "Supabase hydration failed");
@@ -600,6 +685,8 @@ async function performHydration(userId: string): Promise<HydrationResult> {
               dayNumber: Number(d.day_number),
               name: String(d.name),
               notes: (d.notes as string) || null,
+              warmupRoutineId: (d.warmup_routine_id as string) || null,
+              mobilityRoutineId: (d.mobility_routine_id as string) || null,
               exercises: exercisesList,
             };
           });
@@ -610,6 +697,8 @@ async function performHydration(userId: string): Promise<HydrationResult> {
           name: String(p.name),
           description: (p.description as string) || "",
           phaseId: (p.phase_id as string) || null,
+          warmupRoutineId: (p.warmup_routine_id as string) || null,
+          mobilityRoutineId: (p.mobility_routine_id as string) || null,
           isActive: Boolean(p.is_active),
           createdAt: String(p.created_at),
           updatedAt: String(p.updated_at),
@@ -926,6 +1015,118 @@ async function performHydration(userId: string): Promise<HydrationResult> {
       useActivityStore.setState((state) => ({ ...state, activityLogs: parsedActs }));
     }
 
+    // --- 9. HYDRATE PREP EXERCISES & WARMUP/MOBILITY ROUTINES ---
+    {
+      const dbPreps: PrepExerciseItem[] = ((prepExercisesRes.data || []) as Record<string, unknown>[]).map(
+        (pe) => ({
+          id: String(pe.id),
+          userId: pe.user_id ? String(pe.user_id) : null,
+          name: String(pe.name),
+          sectionType: (pe.section_type as PrepExerciseItem["sectionType"]) || "warmup",
+          warmupCategory: (pe.warmup_category as PrepExerciseItem["warmupCategory"]) || null,
+          bodyRegion: (pe.body_region as PrepExerciseItem["bodyRegion"]) || "full_body",
+          trackingType: (pe.tracking_type as PrepExerciseItem["trackingType"]) || "reps",
+          loadingType: (pe.loading_type as PrepExerciseItem["loadingType"]) || "bodyweight",
+          defaultDurationSeconds:
+            pe.default_duration_seconds !== null && pe.default_duration_seconds !== undefined
+              ? Number(pe.default_duration_seconds)
+              : null,
+          defaultSets: Number(pe.default_sets) || 1,
+          defaultReps:
+            pe.default_reps !== null && pe.default_reps !== undefined
+              ? Number(pe.default_reps)
+              : null,
+          isUnilateral: Boolean(pe.is_unilateral),
+          notes: (pe.notes as string) || null,
+          isSystem: Boolean(pe.is_system),
+          createdAt: pe.created_at ? String(pe.created_at) : undefined,
+          updatedAt: pe.updated_at ? String(pe.updated_at) : undefined,
+        })
+      );
+      const dbPrepIds = new Set(dbPreps.map((p) => p.id));
+      const mergedPreps = [
+        ...dbPreps,
+        ...DEFAULT_SYSTEM_PREP_EXERCISES.filter((sys) => !dbPrepIds.has(sys.id)),
+      ];
+
+      const dbRoutines: WorkoutRoutine[] = ((routinesRes.data || []) as Record<string, unknown>[]).map(
+        (r) => {
+          const rawREs = (r.workout_routine_exercises as Record<string, unknown>[]) || [];
+          const exercises: WorkoutRoutineExercise[] = rawREs
+            .sort((a, b) => Number(a.order_index) - Number(b.order_index))
+            .map((rex) => ({
+              id: String(rex.id),
+              routineId: String(r.id),
+              prepExerciseId: rex.prep_exercise_id ? String(rex.prep_exercise_id) : null,
+              exerciseName: String(rex.exercise_name),
+              sectionType: (rex.section_type as WorkoutRoutineExercise["sectionType"]) || "warmup",
+              warmupCategory:
+                (rex.warmup_category as WorkoutRoutineExercise["warmupCategory"]) || null,
+              bodyRegion: (rex.body_region as WorkoutRoutineExercise["bodyRegion"]) || "full_body",
+              trackingType:
+                (rex.tracking_type as WorkoutRoutineExercise["trackingType"]) || "reps",
+              loadingType:
+                (rex.loading_type as WorkoutRoutineExercise["loadingType"]) || "bodyweight",
+              orderIndex: Number(rex.order_index) || 0,
+              targetSets: Number(rex.target_sets) || 1,
+              targetReps:
+                rex.target_reps !== null && rex.target_reps !== undefined
+                  ? Number(rex.target_reps)
+                  : null,
+              targetDurationSeconds:
+                rex.target_duration_seconds !== null &&
+                rex.target_duration_seconds !== undefined
+                  ? Number(rex.target_duration_seconds)
+                  : null,
+              targetWeight:
+                rex.target_weight !== null && rex.target_weight !== undefined
+                  ? Number(rex.target_weight)
+                  : null,
+              isUnilateral: Boolean(rex.is_unilateral),
+              notes: (rex.notes as string) || null,
+            }));
+
+          return {
+            id: String(r.id),
+            userId: r.user_id ? String(r.user_id) : null,
+            name: String(r.name),
+            routineType: (r.routine_type as WorkoutRoutine["routineType"]) || "warmup",
+            description: (r.description as string) || null,
+            bodyRegion: (r.body_region as WorkoutRoutine["bodyRegion"]) || "full_body",
+            estimatedDurationMinutes: Number(r.estimated_duration_minutes) || 6,
+            isDefault: Boolean(r.is_default),
+            isSystem: Boolean(r.is_system),
+            exercises,
+            createdAt: r.created_at ? String(r.created_at) : undefined,
+            updatedAt: r.updated_at ? String(r.updated_at) : undefined,
+          };
+        }
+      );
+
+      const dbRoutineIds = new Set(dbRoutines.map((r) => r.id));
+      const mergedRoutines = [
+        ...dbRoutines,
+        ...DEFAULT_SYSTEM_ROUTINES.filter((sys) => !dbRoutineIds.has(sys.id)),
+      ];
+
+      const userWarmupDefault =
+        mergedRoutines.find((r) => r.routineType === "warmup" && !r.isSystem && r.isDefault)?.id ||
+        mergedRoutines.find((r) => r.routineType === "warmup" && r.isDefault)?.id ||
+        SYSTEM_ROUTINE_IDS.FULL_BODY_WARMUP;
+
+      const userMobilityDefault =
+        mergedRoutines.find((r) => r.routineType === "mobility" && !r.isSystem && r.isDefault)?.id ||
+        mergedRoutines.find((r) => r.routineType === "mobility" && r.isDefault)?.id ||
+        SYSTEM_ROUTINE_IDS.FULL_BODY_COOLDOWN;
+
+      useRoutineStore.setState({
+        prepExercises: mergedPreps,
+        routines: mergedRoutines,
+        defaultWarmupRoutineId: userWarmupDefault,
+        defaultMobilityRoutineId: userMobilityDefault,
+      });
+    }
+
     lastHydratedAtByUser.set(userId, Date.now());
     return { success: true };
   } catch (err: unknown) {
@@ -997,6 +1198,102 @@ function parseWorkoutSessionRow(s: Record<string, unknown>, userId: string): Wor
       };
     });
 
+  const rawSections = (s.workout_session_sections as Record<string, unknown>[]) || [];
+  const parsedSections: WorkoutSessionSection[] | undefined =
+    rawSections.length > 0
+      ? rawSections.map((sec) => {
+          const rawSecExs =
+            (sec.workout_section_exercises as Record<string, unknown>[]) || [];
+          const exercises: WorkoutSectionExercise[] = rawSecExs
+            .sort((a, b) => Number(a.order_index) - Number(b.order_index))
+            .map((se) => {
+              const rawLogs =
+                (se.workout_section_set_logs as Record<string, unknown>[]) || [];
+              const sets: WorkoutSectionSetLog[] = rawLogs
+                .sort((a, b) => Number(a.set_number) - Number(b.set_number))
+                .map((sl) => ({
+                  id: String(sl.id),
+                  sectionExerciseId: String(se.id),
+                  setNumber: Number(sl.set_number) || 1,
+                  side: (sl.side as WorkoutSectionSetLog["side"]) || "none",
+                  weight:
+                    sl.weight !== null && sl.weight !== undefined ? Number(sl.weight) : null,
+                  reps: sl.reps !== null && sl.reps !== undefined ? Number(sl.reps) : null,
+                  durationSeconds:
+                    sl.duration_seconds !== null && sl.duration_seconds !== undefined
+                      ? Number(sl.duration_seconds)
+                      : null,
+                  targetReps:
+                    sl.target_reps !== null && sl.target_reps !== undefined
+                      ? Number(sl.target_reps)
+                      : null,
+                  targetDurationSeconds:
+                    sl.target_duration_seconds !== null &&
+                    sl.target_duration_seconds !== undefined
+                      ? Number(sl.target_duration_seconds)
+                      : null,
+                  targetWeight:
+                    sl.target_weight !== null && sl.target_weight !== undefined
+                      ? Number(sl.target_weight)
+                      : null,
+                  isCompleted: Boolean(sl.is_completed),
+                  isSkipped: Boolean(sl.is_skipped),
+                  completedAt: (sl.completed_at as string) || null,
+                  timerStartedAt:
+                    sl.timer_started_at !== null && sl.timer_started_at !== undefined
+                      ? Number(sl.timer_started_at)
+                      : null,
+                  accumulatedDurationMs: Number(sl.accumulated_duration_ms) || 0,
+                  isTimerRunning: Boolean(sl.is_timer_running),
+                }));
+
+              return {
+                id: String(se.id),
+                sectionId: String(sec.id),
+                prepExerciseId: se.prep_exercise_id ? String(se.prep_exercise_id) : null,
+                exerciseName: String(se.exercise_name),
+                sectionType:
+                  (se.section_type as WorkoutSectionExercise["sectionType"]) || "warmup",
+                warmupCategory:
+                  (se.warmup_category as WorkoutSectionExercise["warmupCategory"]) || null,
+                bodyRegion:
+                  (se.body_region as WorkoutSectionExercise["bodyRegion"]) || "full_body",
+                trackingType:
+                  (se.tracking_type as WorkoutSectionExercise["trackingType"]) || "reps",
+                loadingType:
+                  (se.loading_type as WorkoutSectionExercise["loadingType"]) || "bodyweight",
+                isUnilateral: Boolean(se.is_unilateral),
+                orderIndex: Number(se.order_index) || 0,
+                isSkipped: Boolean(se.is_skipped),
+                isCompleted: Boolean(se.is_completed),
+                notes: (se.notes as string) || null,
+                sets,
+              };
+            });
+
+          return {
+            id: String(sec.id),
+            sessionId: String(s.id),
+            sectionType: sec.section_type as WorkoutSessionSection["sectionType"],
+            routineId: sec.routine_id ? String(sec.routine_id) : null,
+            routineName: (sec.routine_name as string) || null,
+            status: (sec.status as WorkoutSessionSection["status"]) || "pending",
+            startedAt: (sec.started_at as string) || null,
+            completedAt: (sec.completed_at as string) || null,
+            skippedAt: (sec.skipped_at as string) || null,
+            skipReason: (sec.skip_reason as string) || null,
+            accumulatedElapsedMs: Number(sec.accumulated_elapsed_ms) || 0,
+            currentSegmentStartedAt:
+              sec.current_segment_started_at !== null &&
+              sec.current_segment_started_at !== undefined
+                ? Number(sec.current_segment_started_at)
+                : null,
+            durationSeconds: Number(sec.duration_seconds) || 0,
+            exercises,
+          };
+        })
+      : undefined;
+
   const isPaused = Boolean(s.is_paused);
   const dbStatus = String(s.status || "completed");
   const resolvedStatus: WorkoutSessionItem["status"] =
@@ -1026,6 +1323,10 @@ function parseWorkoutSessionRow(s: Record<string, unknown>, userId: string): Wor
     isPaused,
     updatedAt: s.updated_at ? new Date(String(s.updated_at)).getTime() : undefined,
     status: resolvedStatus,
+    currentStage: (s.current_stage as WorkoutStage) || (resolvedStatus === "completed" ? "completed" : "main"),
+    warmupRoutineId: (s.warmup_routine_id as string) || null,
+    mobilityRoutineId: (s.mobility_routine_id as string) || null,
+    sections: parsedSections,
     notes: (s.notes as string) || null,
     totalVolume: Number(s.total_volume) || 0,
     idempotencyKey: (s.idempotency_key as string) || null,

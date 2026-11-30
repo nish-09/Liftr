@@ -10,6 +10,7 @@ import { HistorySkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { formatDuration, cn } from "@/lib/utils";
 import { resolveExerciseLoadingType } from "@/lib/config/exerciseConfig";
 import { calculateVolume } from "@/lib/calculations/strength";
+import { summarizeSessionStages } from "@/lib/workout/lifecycle";
 import {
   downloadWorkoutSheetCSV,
   parseWorkoutSheetCSV,
@@ -572,6 +573,10 @@ export default function HistoryPage() {
                     matchedPlan && sess.planDayId
                       ? matchedPlan.days.find((d) => d.id === sess.planDayId)
                       : undefined;
+                  const hasLifecycleSections = Boolean(sess.sections && sess.sections.length > 0);
+                  const stageSummary = hasLifecycleSections
+                    ? summarizeSessionStages(sess)
+                    : null;
 
                   const totalColCount = 7 + maxSetColumns;
 
@@ -609,7 +614,23 @@ export default function HistoryPage() {
                               )}
                             </div>
 
-                            <div className="flex items-center gap-2 text-[11px] font-bold text-[#142746]">
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold text-[#142746]">
+                              {stageSummary && (
+                                <>
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#F2FA91]/60 border border-[#142746]/25">
+                                    Warm-up:{" "}
+                                    {stageSummary.warmupStatus === "skipped"
+                                      ? "Skipped"
+                                      : `${stageSummary.warmupCompletedExercises}/${stageSummary.warmupTotalExercises} (${formatDuration(stageSummary.durations.warmupSeconds)})`}
+                                  </span>
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#BDF7B6]/55 border border-[#142746]/25">
+                                    Mobility:{" "}
+                                    {stageSummary.mobilityStatus === "skipped"
+                                      ? "Skipped"
+                                      : `${stageSummary.mobilityCompletedExercises}/${stageSummary.mobilityTotalExercises} (${formatDuration(stageSummary.durations.mobilitySeconds)})`}
+                                  </span>
+                                </>
+                              )}
                               {sess.durationSeconds > 0 && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border border-[#142746]">
                                   <Clock className="w-3 h-3" />

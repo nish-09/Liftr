@@ -6,6 +6,10 @@ import {
   clearActiveWorkoutOffline,
 } from "@/lib/offline/db";
 import type { WorkoutSessionItem, SessionExerciseItem, SetLogItem, SetType } from "@/types";
+import type {
+  PrepExerciseItem,
+  WorkoutSectionSetLog,
+} from "@/types/workoutLifecycle";
 import { calculateVolume } from "@/lib/calculations/strength";
 import { resolveExerciseConfig, validateSetCompletion } from "@/lib/config/exerciseConfig";
 import {
@@ -14,9 +18,25 @@ import {
   getLatestCompletedWorkingSets,
   isWorkingSetType,
 } from "@/lib/progression/engine";
+import {
+  buildPrepSetLogs,
+  buildSectionExercisesFromRoutine,
+  canFinishWorkoutSession,
+  computeMainWorkingVolume,
+  computePrepSetTimerSeconds,
+  createSectionExerciseFromPrep,
+  createSessionSections,
+  flushRunningSectionTimers,
+  resolveRoutineForStart,
+  resumeActiveSectionTimers,
+  transitionWorkoutStage,
+  validatePrepSetCompletion,
+} from "@/lib/workout/lifecycle";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { usePlanStore } from "@/stores/usePlanStore";
+import { useRoutineStore } from "@/stores/useRoutineStore";
 import {
   syncWorkoutSessionToSupabase,
   discardActiveSessionInSupabase,
@@ -155,10 +175,49 @@ interface WorkoutStore {
   pauseWorkout: () => void;
   resumeWorkout: () => void;
   updateSessionMeta: (updates: Partial<WorkoutSessionItem>) => void;
-  finishWorkout: () => WorkoutSessionItem | null;
+  finishWorkout: (options?: { force?: boolean }) => WorkoutSessionItem | null;
   discardWorkout: () => void;
   syncTimersNow: () => void;
   tickElapsed: () => void;
+
+  // 3-Stage Lifecycle Actions (Warm-up -> Main -> Mobility -> Ready)
+  completeWarmupStage: () => void;
+  skipWarmupStage: (reason?: string) => void;
+  completeMainStage: () => void;
+  completeMobilityStage: () => void;
+  skipMobilityStage: (reason?: string) => void;
+  navigateToStage: (stage: "warmup" | "main" | "mobility") => void;
+  assignSectionRoutine: (sectionType: "warmup" | "mobility", routineId: string) => void;
+  addPrepExerciseToSection: (sectionType: "warmup" | "mobility", prep: PrepExerciseItem) => void;
+  removePrepExerciseFromSection: (sectionType: "warmup" | "mobility", sectionExerciseId: string) => void;
+  reorderPrepExerciseInSection: (
+    sectionType: "warmup" | "mobility",
+    fromIndex: number,
+    toIndex: number
+  ) => void;
+  toggleSkipSectionExercise: (sectionType: "warmup" | "mobility", sectionExerciseId: string) => void;
+  addPrepSetToExercise: (sectionType: "warmup" | "mobility", sectionExerciseId: string) => void;
+  deletePrepSetFromExercise: (
+    sectionType: "warmup" | "mobility",
+    sectionExerciseId: string,
+    setId: string
+  ) => void;
+  updatePrepSet: (
+    sectionType: "warmup" | "mobility",
+    sectionExerciseId: string,
+    setId: string,
+    updates: Partial<WorkoutSectionSetLog>
+  ) => void;
+  togglePrepSetCompleted: (
+    sectionType: "warmup" | "mobility",
+    sectionExerciseId: string,
+    setId: string
+  ) => { ok: boolean; error?: string };
+  togglePrepSetTimer: (
+    sectionType: "warmup" | "mobility",
+    sectionExerciseId: string,
+    setId: string
+  ) => void;
 
   // Exercise and Set logging
   addExerciseToWorkout: (exerciseId: string, exerciseName?: string, defaultSets?: number) => void;
@@ -226,6 +285,43 @@ export const useWorkoutStore = create<WorkoutStore>()(
       startWorkout: (sessionData) => {
         const now = Date.now();
         const id = sessionData.id || crypto.randomUUID();
+        const routineStore = useRoutineStore.getState();
+        const plan = sessionData.planId
+          ? usePlanStore.getState().plans.find((p) => p.id === sessionData.planId) ?? null
+          : null;
+        const planDay =
+          plan && sessionData.planDayId
+            ? plan.days.find((d) => d.id === sessionData.planDayId) ?? null
+            : null;
+
+        const warmupRoutine = resolveRoutineForStart({
+          routineType: "warmup",
+          explicitRoutineId: sessionData.warmupRoutineId ?? routineStore.defaultWarmupRoutineId,
+          planDay,
+          plan,
+          routines: routineStore.routines,
+        });
+        const mobilityRoutine = resolveRoutineForStart({
+          routineType: "mobility",
+          explicitRoutineId: sessionData.mobilityRoutineId ?? routineStore.defaultMobilityRoutineId,
+          planDay,
+          plan,
+          routines: routineStore.routines,
+        });
+
+        const initialStage = sessionData.currentStage ?? "warmup";
+        const sections =
+          sessionData.sections && sessionData.sections.length > 0
+            ? sessionData.sections
+            : createSessionSections({
+                sessionId: id,
+                now,
+                initialStage,
+                warmupRoutine,
+                mobilityRoutine,
+                prepExercises: routineStore.prepExercises,
+              });
+
         const newSession: WorkoutSessionItem = {
           id,
           userId: sessionData.userId || getActiveClientUserId(),
@@ -243,6 +339,10 @@ export const useWorkoutStore = create<WorkoutStore>()(
           lastPersistedAt: now,
           lastSyncedAt: null,
           status: "active",
+          currentStage: initialStage,
+          warmupRoutineId: warmupRoutine?.id ?? null,
+          mobilityRoutineId: mobilityRoutine?.id ?? null,
+          sections,
           notes: sessionData.notes || "",
           totalVolume: 0,
           idempotencyKey: `sess_${id}`,
@@ -265,6 +365,11 @@ export const useWorkoutStore = create<WorkoutStore>()(
         const now = Date.now();
         const accumulatedMs = computeSessionElapsedMs(activeSession, now);
         const seconds = Math.floor(accumulatedMs / 1000);
+        const flushedSections = flushRunningSectionTimers(
+          activeSession.sections,
+          activeSession,
+          now
+        );
 
         const pausedSession: WorkoutSessionItem = {
           ...activeSession,
@@ -275,6 +380,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
           pausedAt: now,
           updatedAt: now,
           durationSeconds: seconds,
+          sections: flushedSections.length > 0 ? flushedSections : activeSession.sections,
         };
 
         set({
@@ -291,6 +397,12 @@ export const useWorkoutStore = create<WorkoutStore>()(
         if (!activeSession || activeSession.status !== "paused") return;
 
         const now = Date.now();
+        const resumedSections = resumeActiveSectionTimers(
+          activeSession.sections,
+          activeSession.currentStage || "warmup",
+          now
+        );
+
         const resumedSession: WorkoutSessionItem = {
           ...activeSession,
           status: "active",
@@ -298,6 +410,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
           currentSegmentStartedAt: now,
           pausedAt: null,
           updatedAt: now,
+          sections: resumedSections.length > 0 ? resumedSections : activeSession.sections,
         };
 
         set({
@@ -323,18 +436,33 @@ export const useWorkoutStore = create<WorkoutStore>()(
         void saveActiveWorkoutOffline(nextSession);
       },
 
-      finishWorkout: () => {
+      finishWorkout: (options) => {
         const { activeSession } = get();
         if (!activeSession) return null;
+
+        if (!options?.force && !canFinishWorkoutSession(activeSession)) {
+          return null;
+        }
 
         const now = Date.now();
         const finalElapsedMs = computeSessionElapsedMs(activeSession, now);
         const durationSeconds = Math.floor(finalElapsedMs / 1000);
-
-        const totalVol = activeSession.exercises.reduce(
-          (sum, ex) => sum + calculateVolume(ex.sets),
-          0
+        const finalSections = flushRunningSectionTimers(
+          activeSession.sections,
+          activeSession,
+          now
+        ).map((sec) =>
+          sec.status === "active"
+            ? {
+                ...sec,
+                status: "completed" as const,
+                completedAt: sec.completedAt ?? new Date(now).toISOString(),
+              }
+            : sec
         );
+
+        // Strictly count working sets from Main Workout ONLY (never warm-up/mobility sections)
+        const totalVol = computeMainWorkingVolume(activeSession.exercises);
 
         const completedSession: WorkoutSessionItem = {
           ...activeSession,
@@ -346,6 +474,8 @@ export const useWorkoutStore = create<WorkoutStore>()(
           isPaused: false,
           updatedAt: now,
           status: "completed",
+          currentStage: "completed",
+          sections: finalSections.length > 0 ? finalSections : activeSession.sections,
           totalVolume: totalVol,
         };
 
@@ -862,6 +992,444 @@ export const useWorkoutStore = create<WorkoutStore>()(
 
       tickRestTimer: () => {
         get().syncTimersNow();
+      },
+
+      completeWarmupStage: () => {
+        const { activeSession } = get();
+        if (!activeSession) return;
+        const nextSession = transitionWorkoutStage(activeSession, { type: "complete_warmup" });
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      skipWarmupStage: (reason) => {
+        const { activeSession } = get();
+        if (!activeSession) return;
+        const nextSession = transitionWorkoutStage(activeSession, {
+          type: "skip_warmup",
+          reason,
+        });
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      completeMainStage: () => {
+        const { activeSession } = get();
+        if (!activeSession) return;
+        const nextSession = transitionWorkoutStage(activeSession, { type: "complete_main" });
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      completeMobilityStage: () => {
+        const { activeSession } = get();
+        if (!activeSession) return;
+        const nextSession = transitionWorkoutStage(activeSession, { type: "complete_mobility" });
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      skipMobilityStage: (reason) => {
+        const { activeSession } = get();
+        if (!activeSession) return;
+        const nextSession = transitionWorkoutStage(activeSession, {
+          type: "skip_mobility",
+          reason,
+        });
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      navigateToStage: (stage) => {
+        const { activeSession } = get();
+        if (!activeSession) return;
+        const nextSession = transitionWorkoutStage(activeSession, {
+          type: "revisit_stage",
+          stage,
+        });
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      assignSectionRoutine: (sectionType, routineId) => {
+        const { activeSession } = get();
+        if (!activeSession) return;
+        const routineStore = useRoutineStore.getState();
+        const chosen = routineStore.routines.find(
+          (r) => r.id === routineId && r.routineType === sectionType
+        );
+        if (!chosen) return;
+
+        const now = Date.now();
+        const existingSections =
+          activeSession.sections && activeSession.sections.length > 0
+            ? activeSession.sections
+            : createSessionSections({
+                sessionId: activeSession.id,
+                now,
+                initialStage: activeSession.currentStage || "warmup",
+                prepExercises: routineStore.prepExercises,
+              });
+
+        const updatedSections = existingSections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          return {
+            ...sec,
+            routineId: chosen.id,
+            routineName: chosen.name,
+            exercises: buildSectionExercisesFromRoutine(
+              sec.id,
+              chosen,
+              routineStore.prepExercises
+            ),
+          };
+        });
+
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          warmupRoutineId:
+            sectionType === "warmup" ? chosen.id : activeSession.warmupRoutineId,
+          mobilityRoutineId:
+            sectionType === "mobility" ? chosen.id : activeSession.mobilityRoutineId,
+          sections: updatedSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      addPrepExerciseToSection: (sectionType, prep) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          const nextEx = createSectionExerciseFromPrep(sec.id, prep, sec.exercises.length);
+          return {
+            ...sec,
+            exercises: [...sec.exercises, nextEx],
+          };
+        });
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      removePrepExerciseFromSection: (sectionType, sectionExerciseId) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          const remaining = sec.exercises
+            .filter((ex) => ex.id !== sectionExerciseId)
+            .map((ex, idx) => ({ ...ex, orderIndex: idx }));
+          return { ...sec, exercises: remaining };
+        });
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      reorderPrepExerciseInSection: (sectionType, fromIndex, toIndex) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          if (
+            fromIndex < 0 ||
+            toIndex < 0 ||
+            fromIndex >= sec.exercises.length ||
+            toIndex >= sec.exercises.length ||
+            fromIndex === toIndex
+          ) {
+            return sec;
+          }
+          const copy = [...sec.exercises];
+          const [moved] = copy.splice(fromIndex, 1);
+          copy.splice(toIndex, 0, moved);
+          return {
+            ...sec,
+            exercises: copy.map((ex, idx) => ({ ...ex, orderIndex: idx })),
+          };
+        });
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      toggleSkipSectionExercise: (sectionType, sectionExerciseId) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          return {
+            ...sec,
+            exercises: sec.exercises.map((ex) => {
+              if (ex.id !== sectionExerciseId) return ex;
+              const nextSkipped = !ex.isSkipped;
+              return {
+                ...ex,
+                isSkipped: nextSkipped,
+                isCompleted: nextSkipped
+                  ? false
+                  : ex.sets.every((s) => s.isSkipped || s.isCompleted),
+                sets: ex.sets.map((s) => ({
+                  ...s,
+                  isSkipped: nextSkipped,
+                  isTimerRunning: nextSkipped ? false : s.isTimerRunning,
+                  timerStartedAt: nextSkipped ? null : s.timerStartedAt,
+                })),
+              };
+            }),
+          };
+        });
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      addPrepSetToExercise: (sectionType, sectionExerciseId) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          return {
+            ...sec,
+            exercises: sec.exercises.map((ex) => {
+              if (ex.id !== sectionExerciseId) return ex;
+              const maxSetNum = ex.sets.reduce((m, s) => Math.max(m, s.setNumber), 0);
+              const lastSet = ex.sets[ex.sets.length - 1];
+              const newSets = buildPrepSetLogs({
+                sectionExerciseId: ex.id,
+                targetSets: 1,
+                trackingType: ex.trackingType,
+                loadingType: ex.loadingType,
+                isUnilateral: ex.isUnilateral,
+                targetReps: lastSet?.reps ?? lastSet?.targetReps ?? 10,
+                targetDurationSeconds:
+                  lastSet?.durationSeconds ?? lastSet?.targetDurationSeconds ?? 30,
+                targetWeight: lastSet?.weight ?? lastSet?.targetWeight ?? 0,
+              }).map((s) => ({ ...s, setNumber: maxSetNum + 1 }));
+              return {
+                ...ex,
+                isSkipped: false,
+                isCompleted: false,
+                sets: [...ex.sets, ...newSets],
+              };
+            }),
+          };
+        });
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      deletePrepSetFromExercise: (sectionType, sectionExerciseId, setId) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          return {
+            ...sec,
+            exercises: sec.exercises.map((ex) => {
+              if (ex.id !== sectionExerciseId || ex.sets.length <= 1) return ex;
+              const remaining = ex.sets.filter((s) => s.id !== setId);
+              return {
+                ...ex,
+                isCompleted: remaining.every((s) => s.isCompleted || s.isSkipped),
+                sets: remaining,
+              };
+            }),
+          };
+        });
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+      },
+
+      updatePrepSet: (sectionType, sectionExerciseId, setId, updates) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          return {
+            ...sec,
+            exercises: sec.exercises.map((ex) => {
+              if (ex.id !== sectionExerciseId) return ex;
+              return {
+                ...ex,
+                sets: ex.sets.map((s) => (s.id === setId ? { ...s, ...updates } : s)),
+              };
+            }),
+          };
+        });
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        void saveActiveWorkoutOffline(nextSession);
+      },
+
+      togglePrepSetCompleted: (sectionType, sectionExerciseId, setId) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return { ok: false, error: "No active session" };
+        const sec = activeSession.sections.find((s) => s.sectionType === sectionType);
+        const ex = sec?.exercises.find((e) => e.id === sectionExerciseId);
+        const targetSet = ex?.sets.find((s) => s.id === setId);
+        if (!ex || !targetSet) return { ok: false, error: "Set not found" };
+
+        const now = Date.now();
+        const willComplete = !targetSet.isCompleted;
+        const liveSeconds = computePrepSetTimerSeconds(targetSet, now);
+        const effectiveDuration =
+          ex.trackingType === "duration"
+            ? Math.max(liveSeconds, targetSet.durationSeconds ?? 0)
+            : targetSet.durationSeconds;
+
+        if (willComplete) {
+          const check = validatePrepSetCompletion(ex, targetSet, effectiveDuration ?? undefined);
+          if (!check.valid) {
+            return { ok: false, error: check.reason || "Invalid prep set values" };
+          }
+        }
+
+        const nextSections = activeSession.sections.map((section) => {
+          if (section.sectionType !== sectionType) return section;
+          return {
+            ...section,
+            exercises: section.exercises.map((exercise) => {
+              if (exercise.id !== sectionExerciseId) return exercise;
+              const updatedSets = exercise.sets.map((s) => {
+                if (s.id !== setId) return s;
+                return {
+                  ...s,
+                  isCompleted: willComplete,
+                  isSkipped: false,
+                  completedAt: willComplete ? new Date(now).toISOString() : null,
+                  durationSeconds:
+                    exercise.trackingType === "duration" ? effectiveDuration : s.durationSeconds,
+                  isTimerRunning: false,
+                  timerStartedAt: null,
+                  accumulatedDurationMs:
+                    exercise.trackingType === "duration" && effectiveDuration
+                      ? effectiveDuration * 1000
+                      : s.accumulatedDurationMs ?? 0,
+                };
+              });
+              const allDone =
+                updatedSets.length > 0 &&
+                updatedSets.every((s) => s.isCompleted || s.isSkipped);
+              return {
+                ...exercise,
+                isSkipped: false,
+                isCompleted: allDone,
+                sets: updatedSets,
+              };
+            }),
+          };
+        });
+
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        persistActiveLocallyAndCloud(nextSession, get().setSyncStatus);
+        return { ok: true };
+      },
+
+      togglePrepSetTimer: (sectionType, sectionExerciseId, setId) => {
+        const { activeSession } = get();
+        if (!activeSession?.sections) return;
+        const now = Date.now();
+        const nextSections = activeSession.sections.map((sec) => {
+          if (sec.sectionType !== sectionType) return sec;
+          return {
+            ...sec,
+            exercises: sec.exercises.map((ex) => {
+              if (ex.id !== sectionExerciseId) return ex;
+              return {
+                ...ex,
+                sets: ex.sets.map((s) => {
+                  if (s.id !== setId) {
+                    // Pause any other running timer in the same exercise cleanly
+                    if (s.isTimerRunning && typeof s.timerStartedAt === "number") {
+                      const nextAcc =
+                        (s.accumulatedDurationMs ?? 0) + Math.max(0, now - s.timerStartedAt);
+                      return {
+                        ...s,
+                        accumulatedDurationMs: nextAcc,
+                        durationSeconds: Math.round(nextAcc / 1000),
+                        isTimerRunning: false,
+                        timerStartedAt: null,
+                      };
+                    }
+                    return s;
+                  }
+
+                  if (s.isTimerRunning && typeof s.timerStartedAt === "number") {
+                    const nextAcc =
+                      (s.accumulatedDurationMs ?? 0) + Math.max(0, now - s.timerStartedAt);
+                    return {
+                      ...s,
+                      accumulatedDurationMs: nextAcc,
+                      durationSeconds: Math.max(1, Math.round(nextAcc / 1000)),
+                      isTimerRunning: false,
+                      timerStartedAt: null,
+                    };
+                  }
+
+                  return {
+                    ...s,
+                    isTimerRunning: true,
+                    timerStartedAt: now,
+                  };
+                }),
+              };
+            }),
+          };
+        });
+
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          sections: nextSections,
+          updatedAt: now,
+        };
+        set({ activeSession: nextSession, syncStatus: "pending" });
+        void saveActiveWorkoutOffline(nextSession);
       },
 
       setSyncStatus: (status) => set({ syncStatus: status }),

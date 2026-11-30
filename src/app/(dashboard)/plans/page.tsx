@@ -7,6 +7,8 @@ import { useExerciseStore } from "@/stores/useExerciseStore";
 import { useWorkoutStore } from "@/stores/useWorkoutStore";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { useRoutineStore } from "@/stores/useRoutineStore";
+import { RoutineManagerModal } from "@/components/workout/RoutineManagerModal";
 import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
 import {
   buildInitialExerciseSets,
@@ -43,16 +45,19 @@ export default function PlansPage() {
     removeDayFromPlan,
     duplicateDayInPlan,
     updateDayName,
+    updateDayRoutines,
     addExerciseToDay,
     removeExerciseFromDay,
     updatePlanExercise,
     moveExerciseOrder,
   } = usePlanStore();
 
+  const { routines, defaultWarmupRoutineId, defaultMobilityRoutineId } = useRoutineStore();
   const { exercises } = useExerciseStore();
   const { startWorkout } = useWorkoutStore();
   const { sessions } = useHistoryStore();
   const preferences = usePreferencesStore((s) => s.preferences);
+  const [routineModalOpen, setRoutineModalOpen] = useState(false);
 
   const [selectedPlanId, setSelectedPlanId] = useState<string>(plans[0]?.id || "");
   const [selectedDayId, setSelectedDayId] = useState<string>(plans[0]?.days[0]?.id || "");
@@ -173,6 +178,9 @@ export default function PlansPage() {
       planId: currentPlan.id,
       planDayId: day.id,
       phaseId: currentPlan.phaseId,
+      warmupRoutineId: day.warmupRoutineId ?? currentPlan.warmupRoutineId ?? defaultWarmupRoutineId,
+      mobilityRoutineId:
+        day.mobilityRoutineId ?? currentPlan.mobilityRoutineId ?? defaultMobilityRoutineId,
       exercises: sessionExercises,
     });
 
@@ -441,6 +449,73 @@ export default function PlansPage() {
                     </div>
                   </div>
 
+                  {/* Warm-up & Mobility Routine Assignments for this Day */}
+                  <div className="p-3.5 rounded-2xl bg-[#FAF9FD] border border-[#142746]/15 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-5">
+                      <label className="block text-[10px] font-black uppercase text-[#8993A5] mb-1">
+                        Warm-up Routine
+                      </label>
+                      <select
+                        value={
+                          currentDay.warmupRoutineId ||
+                          currentPlan.warmupRoutineId ||
+                          defaultWarmupRoutineId ||
+                          ""
+                        }
+                        onChange={(e) =>
+                          updateDayRoutines(currentPlan.id, currentDay.id, {
+                            warmupRoutineId: e.target.value || null,
+                          })
+                        }
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#142746]/25 text-xs font-bold text-[#142746]"
+                      >
+                        {routines
+                          .filter((r) => r.routineType === "warmup")
+                          .map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-5">
+                      <label className="block text-[10px] font-black uppercase text-[#8993A5] mb-1">
+                        Mobility / Cool-down
+                      </label>
+                      <select
+                        value={
+                          currentDay.mobilityRoutineId ||
+                          currentPlan.mobilityRoutineId ||
+                          defaultMobilityRoutineId ||
+                          ""
+                        }
+                        onChange={(e) =>
+                          updateDayRoutines(currentPlan.id, currentDay.id, {
+                            mobilityRoutineId: e.target.value || null,
+                          })
+                        }
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#142746]/25 text-xs font-bold text-[#142746]"
+                      >
+                        {routines
+                          .filter((r) => r.routineType === "mobility")
+                          .map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <button
+                        type="button"
+                        onClick={() => setRoutineModalOpen(true)}
+                        className="w-full py-2 px-3 rounded-xl bg-white border border-[#142746] text-[11px] font-bold text-[#142746] hover:bg-[#E9FF91] cursor-pointer"
+                      >
+                        Customize
+                      </button>
+                    </div>
+                  </div>
+
                   {currentDay.exercises.length === 0 ? (
                     <div className="p-8 text-center rounded-2xl border-[1.5px] border-dashed border-[#142746]/30 bg-[#FAF9FD] space-y-3">
                       <p className="text-xs text-[#8993A5] font-semibold">
@@ -531,6 +606,11 @@ export default function PlansPage() {
         onSelectExercise={setSelectedExerciseId}
         onClose={() => setIsAddExerciseModalOpen(false)}
         onSubmit={handleAddExerciseToCurrentDay}
+      />
+
+      <RoutineManagerModal
+        open={routineModalOpen}
+        onClose={() => setRoutineModalOpen(false)}
       />
     </div>
   );

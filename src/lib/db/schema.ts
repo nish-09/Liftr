@@ -194,6 +194,8 @@ export const workoutPlans = pgTable("workout_plans", {
   name: text("name").notNull(),
   description: text("description"),
   phaseId: uuid("phase_id").references(() => trainingPhases.id, { onDelete: "set null" }),
+  warmupRoutineId: uuid("warmup_routine_id"),
+  mobilityRoutineId: uuid("mobility_routine_id"),
   isActive: boolean("is_active").default(false).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
@@ -206,6 +208,8 @@ export const planDays = pgTable("plan_days", {
   dayNumber: integer("day_number").notNull(),
   name: text("name").notNull(), // e.g., "Push A - Chest & Triceps"
   notes: text("notes"),
+  warmupRoutineId: uuid("warmup_routine_id"),
+  mobilityRoutineId: uuid("mobility_routine_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -242,6 +246,9 @@ export const workoutSessions = pgTable("workout_sessions", {
   currentSegmentStartedAt: text("current_segment_started_at"),
   pausedAt: text("paused_at"),
   status: sessionStatusEnum("status").default("active").notNull(),
+  currentStage: text("current_stage").default("warmup").notNull(),
+  warmupRoutineId: uuid("warmup_routine_id"),
+  mobilityRoutineId: uuid("mobility_routine_id"),
   notes: text("notes"),
   totalVolume: numeric("total_volume", { precision: 10, scale: 2 }).default("0").notNull(),
   idempotencyKey: text("idempotency_key").unique(),
@@ -603,3 +610,121 @@ export const savedMealItemsRelations = relations(savedMealItems, ({ one }) => ({
     references: [savedMeals.id],
   }),
 }));
+
+// 26. Warm-up / Mobility Prep Exercises (System + User Custom)
+export const prepExercises = pgTable("prep_exercises", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  sectionType: text("section_type").notNull(), // warmup | mobility
+  warmupCategory: text("warmup_category"), // general_warmup | dynamic_mobility | muscle_activation
+  bodyRegion: text("body_region").default("full_body").notNull(),
+  trackingType: text("tracking_type").default("reps").notNull(), // reps | weighted_reps | duration | sets_reps
+  loadingType: text("loading_type").default("bodyweight").notNull(),
+  defaultDurationSeconds: integer("default_duration_seconds"),
+  defaultSets: integer("default_sets").default(1).notNull(),
+  defaultReps: integer("default_reps"),
+  isUnilateral: boolean("is_unilateral").default(false).notNull(),
+  notes: text("notes"),
+  isSystem: boolean("is_system").default(false).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 27. Reusable Warm-up & Mobility Routines
+export const workoutRoutines = pgTable("workout_routines", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  routineType: text("routine_type").notNull(), // warmup | mobility
+  description: text("description"),
+  bodyRegion: text("body_region").default("full_body").notNull(),
+  estimatedDurationMinutes: integer("estimated_duration_minutes").default(8).notNull(),
+  isDefault: boolean("is_default").default(false).notNull(),
+  isSystem: boolean("is_system").default(false).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 28. Routine Exercises
+export const workoutRoutineExercises = pgTable("workout_routine_exercises", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  routineId: uuid("routine_id").references(() => workoutRoutines.id, { onDelete: "cascade" }).notNull(),
+  prepExerciseId: uuid("prep_exercise_id").references(() => prepExercises.id, { onDelete: "set null" }),
+  exerciseName: text("exercise_name").notNull(),
+  sectionType: text("section_type").notNull(),
+  warmupCategory: text("warmup_category"),
+  bodyRegion: text("body_region").default("full_body").notNull(),
+  trackingType: text("tracking_type").default("reps").notNull(),
+  loadingType: text("loading_type").default("bodyweight").notNull(),
+  orderIndex: integer("order_index").default(0).notNull(),
+  targetSets: integer("target_sets").default(1).notNull(),
+  targetReps: integer("target_reps"),
+  targetDurationSeconds: integer("target_duration_seconds"),
+  targetWeight: numeric("target_weight", { precision: 6, scale: 2 }),
+  isUnilateral: boolean("is_unilateral").default(false).notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 29. Workout Session Sections
+export const workoutSessionSections = pgTable("workout_session_sections", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  sessionId: uuid("session_id").references(() => workoutSessions.id, { onDelete: "cascade" }).notNull(),
+  sectionType: text("section_type").notNull(), // warmup | main | mobility
+  routineId: uuid("routine_id").references(() => workoutRoutines.id, { onDelete: "set null" }),
+  routineName: text("routine_name"),
+  status: text("status").default("pending").notNull(), // pending | active | completed | skipped
+  startedAt: timestamp("started_at", { withTimezone: true }),
+  completedAt: timestamp("completed_at", { withTimezone: true }),
+  skippedAt: timestamp("skipped_at", { withTimezone: true }),
+  skipReason: text("skip_reason"),
+  accumulatedElapsedMs: integer("accumulated_elapsed_ms").default(0).notNull(),
+  currentSegmentStartedAt: text("current_segment_started_at"),
+  durationSeconds: integer("duration_seconds").default(0).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 30. Workout Section Exercises
+export const workoutSectionExercises = pgTable("workout_section_exercises", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  sectionId: uuid("section_id").references(() => workoutSessionSections.id, { onDelete: "cascade" }).notNull(),
+  sessionId: uuid("session_id").references(() => workoutSessions.id, { onDelete: "cascade" }).notNull(),
+  prepExerciseId: uuid("prep_exercise_id").references(() => prepExercises.id, { onDelete: "set null" }),
+  exerciseName: text("exercise_name").notNull(),
+  sectionType: text("section_type").notNull(),
+  warmupCategory: text("warmup_category"),
+  bodyRegion: text("body_region").default("full_body").notNull(),
+  trackingType: text("tracking_type").default("reps").notNull(),
+  loadingType: text("loading_type").default("bodyweight").notNull(),
+  isUnilateral: boolean("is_unilateral").default(false).notNull(),
+  orderIndex: integer("order_index").default(0).notNull(),
+  isSkipped: boolean("is_skipped").default(false).notNull(),
+  isCompleted: boolean("is_completed").default(false).notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 31. Workout Section Set Logs
+export const workoutSectionSetLogs = pgTable("workout_section_set_logs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  sectionExerciseId: uuid("section_exercise_id").references(() => workoutSectionExercises.id, { onDelete: "cascade" }).notNull(),
+  sessionId: uuid("session_id").references(() => workoutSessions.id, { onDelete: "cascade" }).notNull(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+  setNumber: integer("set_number").default(1).notNull(),
+  side: text("side").default("none").notNull(), // none | left | right
+  weight: numeric("weight", { precision: 6, scale: 2 }),
+  reps: integer("reps"),
+  durationSeconds: integer("duration_seconds"),
+  targetReps: integer("target_reps"),
+  targetDurationSeconds: integer("target_duration_seconds"),
+  targetWeight: numeric("target_weight", { precision: 6, scale: 2 }),
+  isCompleted: boolean("is_completed").default(false).notNull(),
+  isSkipped: boolean("is_skipped").default(false).notNull(),
+  completedAt: timestamp("completed_at", { withTimezone: true }),
+  timerStartedAt: text("timer_started_at"),
+  accumulatedDurationMs: integer("accumulated_duration_ms").default(0).notNull(),
+  isTimerRunning: boolean("is_timer_running").default(false).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});

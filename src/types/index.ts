@@ -118,6 +118,10 @@ export interface WorkoutSessionItem {
   notes?: string | null;
   totalVolume: number;
   idempotencyKey?: string | null;
+  currentStage?: import("./workoutLifecycle").WorkoutStage;
+  warmupRoutineId?: string | null;
+  mobilityRoutineId?: string | null;
+  sections?: import("./workoutLifecycle").WorkoutSessionSection[];
   exercises: SessionExerciseItem[];
 }
 
@@ -147,6 +151,8 @@ export interface PlanDayItem {
   dayNumber: number;
   name: string;
   notes?: string | null;
+  warmupRoutineId?: string | null;
+  mobilityRoutineId?: string | null;
   exercises: PlanExerciseItem[];
 }
 
@@ -156,6 +162,8 @@ export interface WorkoutPlanItem {
   name: string;
   description?: string | null;
   phaseId?: string | null;
+  warmupRoutineId?: string | null;
+  mobilityRoutineId?: string | null;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -234,3 +242,4 @@ export interface PersonalRecordItem {
 }
 
 export * from "./nutrition";
+export * from "./workoutLifecycle";

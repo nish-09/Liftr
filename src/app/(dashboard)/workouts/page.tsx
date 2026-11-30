@@ -7,6 +7,16 @@ import { useWorkoutStore } from "@/stores/useWorkoutStore";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { useRoutineStore } from "@/stores/useRoutineStore";
+import {
+  canFinishWorkoutSession,
+  computeStageDurations,
+  summarizeSessionStages,
+} from "@/lib/workout/lifecycle";
+import { StageIndicator } from "@/components/workout/StageIndicator";
+import { PrepStageView } from "@/components/workout/PrepStageView";
+import { ReadyToFinishView } from "@/components/workout/WorkoutSummaryModal";
+import { RoutineManagerModal } from "@/components/workout/RoutineManagerModal";
 import {
   resolveExerciseConfig,
   doesLoadingTypeUseWeightInput,
@@ -43,6 +53,15 @@ import {
 
 interface CompletionSummary {
   durationSeconds: number;
+  warmupSeconds: number;
+  mainSeconds: number;
+  mobilitySeconds: number;
+  warmupStatus: string;
+  mobilityStatus: string;
+  warmupCompletedExercises: number;
+  warmupTotalExercises: number;
+  mobilityCompletedExercises: number;
+  mobilityTotalExercises: number;
   totalVolume: number;
   exercisesCount: number;
   completedSetsCount: number;
@@ -70,9 +89,12 @@ export default function WorkoutsPage() {
     deleteSetFromExercise,
     updateSet,
     toggleSetCompleted,
+    completeMainStage,
+    navigateToStage,
     syncStatus,
   } = useWorkoutStore();
 
+  const { routines, defaultWarmupRoutineId, defaultMobilityRoutineId } = useRoutineStore();
   const { exercises } = useExerciseStore();
   const { sessions, addCompletedSession } = useHistoryStore();
   const { preferences, updatePreferences } = usePreferencesStore();
@@ -90,6 +112,10 @@ export default function WorkoutsPage() {
   const [completionSummary, setCompletionSummary] = useState<CompletionSummary | null>(null);
   const [sessionNotes, setSessionNotes] = useState("");
   const [focusedExerciseId, setFocusedExerciseId] = useState<string | null>(null);
+  const [selectedLauncherWarmupId, setSelectedLauncherWarmupId] = useState<string>("");
+  const [selectedLauncherMobilityId, setSelectedLauncherMobilityId] = useState<string>("");
+  const [routineManagerOpen, setRoutineManagerOpen] = useState(false);
+  const [stageNotice, setStageNotice] = useState<string | null>(null);
   const [setValidationError, setSetValidationError] = useState<{
     sessionExId: string;
     setId: string;
@@ -122,7 +148,11 @@ export default function WorkoutsPage() {
     null;
 
   function handleStartEmptySession() {
-    startWorkout({ name: "Full Body Functional Session" });
+    startWorkout({
+      name: "Full Body Functional Session",
+      warmupRoutineId: selectedLauncherWarmupId || defaultWarmupRoutineId,
+      mobilityRoutineId: selectedLauncherMobilityId || defaultMobilityRoutineId,
+    });
   }
 
   function handleAddExercise(e: React.FormEvent) {
@@ -135,9 +165,26 @@ export default function WorkoutsPage() {
 
   function handleFinishSession() {
     if (!activeSession) return;
+    setStageNotice(null);
+
+    if (!canFinishWorkoutSession(activeSession)) {
+      if (activeSession.currentStage === "warmup") {
+        setStageNotice("Complete or explicitly skip Warm-up before continuing.");
+        return;
+      }
+      if (activeSession.currentStage === "main") {
+        completeMainStage();
+        setStageNotice("Moved to Stage 03: complete or skip Mobility before finishing.");
+        return;
+      }
+      setStageNotice("Complete or explicitly skip Mobility before finishing workout.");
+      return;
+    }
+
     const finished = finishWorkout();
     if (!finished) return;
 
+    const stageStats = summarizeSessionStages(finished);
     const { newPRs } = addCompletedSession({
       ...finished,
       notes: sessionNotes || finished.notes,
@@ -145,6 +192,15 @@ export default function WorkoutsPage() {
 
     setCompletionSummary({
       durationSeconds: finished.durationSeconds,
+      warmupSeconds: stageStats.durations.warmupSeconds,
+      mainSeconds: stageStats.durations.mainSeconds,
+      mobilitySeconds: stageStats.durations.mobilitySeconds,
+      warmupStatus: stageStats.warmupStatus,
+      mobilityStatus: stageStats.mobilityStatus,
+      warmupCompletedExercises: stageStats.warmupCompletedExercises,
+      warmupTotalExercises: stageStats.warmupTotalExercises,
+      mobilityCompletedExercises: stageStats.mobilityCompletedExercises,
+      mobilityTotalExercises: stageStats.mobilityTotalExercises,
       totalVolume: finished.totalVolume,
       exercisesCount: finished.exercises.length,
       completedSetsCount,
@@ -168,32 +224,82 @@ export default function WorkoutsPage() {
 
   // Empty / Launcher View
   if (!activeSession) {
+    const warmupRoutines = routines.filter((r) => r.routineType === "warmup");
+    const mobilityRoutines = routines.filter((r) => r.routineType === "mobility");
+
     return (
       <div className="space-y-6">
-        <PageHeader title="Live Workout" />
+        <PageHeader
+          title="Live Workout"
+          actions={
+            <button
+              type="button"
+              onClick={() => setRoutineManagerOpen(true)}
+              className="neo-btn px-4 py-2 rounded-xl bg-white text-[#142746] text-xs font-bold cursor-pointer"
+            >
+              Manage Warm-up &amp; Mobility
+            </button>
+          }
+        />
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-          <PastelCard tone="lime" className="p-6 flex flex-col justify-between space-y-6">
+          <PastelCard tone="white" className="p-6 flex flex-col justify-between space-y-5">
             <div className="space-y-3">
-              <div className="w-11 h-11 rounded-xl bg-white border-[1.5px] border-[#142746] flex items-center justify-center">
-                <Play className="w-5 h-5 fill-[#142746] text-[#142746] ml-0.5" />
+              <div className="w-11 h-11 rounded-xl bg-[#EBCBF7] border-[1.5px] border-[#142746] flex items-center justify-center">
+                <Flame className="w-5 h-5 text-[#142746]" />
               </div>
               <div>
                 <h2 className="text-xl font-heading font-extrabold text-[#142746]">
                   Empty Workout
                 </h2>
                 <p className="text-xs sm:text-sm text-[#142746]/75 mt-1 leading-relaxed">
-                  Add exercises and log sets as you go.
+                  Starts with Warm-up, flows into your Main Workout, and closes with Mobility.
                 </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-[#8993A5] mb-1">
+                    Warm-up Routine
+                  </label>
+                  <select
+                    value={selectedLauncherWarmupId || defaultWarmupRoutineId || ""}
+                    onChange={(e) => setSelectedLauncherWarmupId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[#FAF9FD] border border-[#142746]/25 text-xs font-bold text-[#142746]"
+                  >
+                    {warmupRoutines.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-[#8993A5] mb-1">
+                    Mobility Routine
+                  </label>
+                  <select
+                    value={selectedLauncherMobilityId || defaultMobilityRoutineId || ""}
+                    onChange={(e) => setSelectedLauncherMobilityId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[#FAF9FD] border border-[#142746]/25 text-xs font-bold text-[#142746]"
+                  >
+                    {mobilityRoutines.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
 
             <button
+              type="button"
               onClick={handleStartEmptySession}
               className="neo-btn w-full py-3.5 px-5 rounded-xl bg-[#142746] hover:bg-[#1e3863] text-white font-heading font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
             >
               <Play className="w-4 h-4 fill-[#E9FF91] text-[#E9FF91]" />
-              <span>Start Empty Workout</span>
+              <span>Start Structured Session</span>
             </button>
           </PastelCard>
 
@@ -221,9 +327,21 @@ export default function WorkoutsPage() {
             </Link>
           </PastelCard>
         </div>
+
+        <RoutineManagerModal
+          open={routineManagerOpen}
+          onClose={() => setRoutineManagerOpen(false)}
+        />
       </div>
     );
   }
+
+  const stageSummary = summarizeSessionStages(activeSession);
+  const stageDurations = computeStageDurations(activeSession);
+  const currentStage = activeSession.currentStage || (activeSession.sections?.length ? "warmup" : "main");
+  const warmupSection = activeSession.sections?.find((s) => s.sectionType === "warmup");
+  const mobilitySection = activeSession.sections?.find((s) => s.sectionType === "mobility");
+  const stageReadyToFinish = canFinishWorkoutSession(activeSession);
 
   const restMins = Math.floor(restTimer.remainingSeconds / 60);
   const restSecs = restTimer.remainingSeconds % 60;
@@ -327,10 +445,15 @@ export default function WorkoutsPage() {
 
           <button
             onClick={handleFinishSession}
-            className="neo-btn min-h-[44px] px-4 py-2.5 rounded-xl bg-[#142746] hover:bg-[#1e3863] text-white font-heading text-xs font-bold flex items-center justify-center gap-1.5 flex-1 sm:flex-initial cursor-pointer"
+            className={cn(
+              "neo-btn min-h-[44px] px-4 py-2.5 rounded-xl font-heading text-xs font-bold flex items-center justify-center gap-1.5 flex-1 sm:flex-initial cursor-pointer",
+              stageReadyToFinish
+                ? "bg-[#142746] hover:bg-[#1e3863] text-white"
+                : "bg-white text-[#142746] border border-[#142746]/25"
+            )}
           >
             <Check className="w-4 h-4 text-[#BDF7B6] stroke-[2.5]" />
-            <span>Finish Workout</span>
+            <span>{stageReadyToFinish ? "Finish Workout" : "Review / Finish"}</span>
           </button>
 
           <button
@@ -347,6 +470,59 @@ export default function WorkoutsPage() {
           </button>
         </div>
       </PastelCard>
+
+      {/* Structured 3-Stage Stepper */}
+      {activeSession.sections && activeSession.sections.length > 0 && (
+        <StageIndicator
+          currentStage={currentStage}
+          warmupStatus={stageSummary.warmupStatus}
+          mainStatus={stageSummary.mainStatus}
+          mobilityStatus={stageSummary.mobilityStatus}
+          durations={stageDurations}
+          onNavigateToStage={(stage) => {
+            setStageNotice(null);
+            navigateToStage(stage);
+          }}
+        />
+      )}
+
+      {stageNotice && (
+        <div className="px-4 py-3 rounded-2xl bg-[#F2FA91]/60 border border-[#142746]/20 text-xs font-extrabold text-[#142746]">
+          {stageNotice}
+        </div>
+      )}
+
+      {/* Stage 01: Warm-up */}
+      {currentStage === "warmup" && warmupSection && (
+        <PrepStageView
+          section={warmupSection}
+          sectionElapsedSeconds={stageDurations.warmupSeconds}
+          weightUnit={preferences.weightUnit}
+        />
+      )}
+
+      {/* Stage 03: Mobility / Cool-down */}
+      {currentStage === "mobility" && mobilitySection && (
+        <PrepStageView
+          section={mobilitySection}
+          sectionElapsedSeconds={stageDurations.mobilitySeconds}
+          weightUnit={preferences.weightUnit}
+        />
+      )}
+
+      {/* Stage 04: Ready to Finish Review */}
+      {currentStage === "ready_to_finish" && (
+        <ReadyToFinishView
+          session={activeSession}
+          weightUnit={preferences.weightUnit}
+          onReviewStage={(stage) => navigateToStage(stage)}
+          onConfirmFinish={handleFinishSession}
+        />
+      )}
+
+      {/* Stage 02: Main Workout */}
+      {currentStage === "main" && (
+        <>
 
       {/* Prominent Inline Rest Timer Banner when active */}
       {(restTimer.isRunning || restTimer.remainingSeconds > 0) && (
@@ -1072,7 +1248,28 @@ export default function WorkoutsPage() {
           );
         })}
 
-        {/* Add Exercise & Finish Session Footer */}
+        {/* Prompt to proceed to Mobility once all Main Workout sets are completed */}
+        {totalSetsCount > 0 && completedSetsCount === totalSetsCount && (
+          <div className="p-4 rounded-2xl bg-[#BDF7B6]/45 border-[1.5px] border-[#142746] flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-extrabold text-[#142746]">
+                Main Workout Completed!
+              </div>
+              <p className="text-xs font-semibold text-[#142746]/75">
+                All {totalSetsCount} working sets logged. Continue to Mobility / Cool-down to wrap up safely.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={completeMainStage}
+              className="neo-btn px-5 py-2.5 rounded-xl bg-[#142746] text-[#E9FF91] text-xs font-extrabold cursor-pointer"
+            >
+              Continue to Mobility &rarr;
+            </button>
+          </div>
+        )}
+
+        {/* Add Exercise & Proceed to Mobility Footer */}
         <div className="flex flex-col sm:flex-row gap-3">
           <button
             onClick={() => setIsAddExerciseOpen(true)}
@@ -1082,15 +1279,28 @@ export default function WorkoutsPage() {
             <span>Add Exercise</span>
           </button>
 
-          <button
-            onClick={handleFinishSession}
-            className="neo-btn lg:hidden min-h-[48px] py-3.5 px-5 rounded-2xl bg-[#142746] text-white font-heading font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <Check className="w-4 h-4 text-[#BDF7B6] stroke-[2.5]" />
-            <span>Finish &amp; Save Workout</span>
-          </button>
+          {activeSession.sections && activeSession.sections.length > 0 ? (
+            <button
+              type="button"
+              onClick={completeMainStage}
+              className="neo-btn min-h-[48px] py-3.5 px-5 rounded-2xl bg-[#142746] text-[#E9FF91] font-heading font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <span>Complete Main &amp; Continue to Mobility</span>
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              onClick={handleFinishSession}
+              className="neo-btn lg:hidden min-h-[48px] py-3.5 px-5 rounded-2xl bg-[#142746] text-white font-heading font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Check className="w-4 h-4 text-[#BDF7B6] stroke-[2.5]" />
+              <span>Finish &amp; Save Workout</span>
+            </button>
+          )}
         </div>
       </div>
+      </>
+      )}
 
       {/* Add Movement Modal */}
       {isAddExerciseOpen && (
@@ -1227,7 +1437,7 @@ export default function WorkoutsPage() {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
               <div className="p-3 rounded-xl bg-white border-[1.5px] border-[#142746]">
                 <span className="text-[10px] font-bold uppercase text-[#8993A5] block">
-                  Duration
+                  Total Time
                 </span>
                 <span className="text-base font-extrabold stat-number text-[#142746]">
                   {formatDuration(completionSummary.durationSeconds)}
@@ -1235,15 +1445,15 @@ export default function WorkoutsPage() {
               </div>
               <div className="p-3 rounded-xl bg-white border-[1.5px] border-[#142746]">
                 <span className="text-[10px] font-bold uppercase text-[#8993A5] block">
-                  Volume
+                  Main Volume
                 </span>
                 <span className="text-base font-extrabold stat-number text-[#142746]">
-                  {completionSummary.totalVolume.toLocaleString()} kg
+                  {completionSummary.totalVolume.toLocaleString()} {preferences.weightUnit}
                 </span>
               </div>
               <div className="p-3 rounded-xl bg-white border-[1.5px] border-[#142746]">
                 <span className="text-[10px] font-bold uppercase text-[#8993A5] block">
-                  Sets Logged
+                  Main Sets
                 </span>
                 <span className="text-base font-extrabold stat-number text-[#142746]">
                   {completionSummary.completedSetsCount}
@@ -1256,6 +1466,40 @@ export default function WorkoutsPage() {
                 <span className="text-base font-extrabold stat-number text-[#142746]">
                   {completionSummary.exercisesCount}
                 </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-left">
+              <div className="p-3 rounded-xl bg-white border border-[#142746]/25">
+                <div className="text-[10px] font-black uppercase text-[#8993A5]">Warm-up</div>
+                <div className="text-xs font-extrabold text-[#142746] mt-0.5">
+                  {completionSummary.warmupStatus === "skipped"
+                    ? "Skipped"
+                    : `${completionSummary.warmupCompletedExercises}/${completionSummary.warmupTotalExercises} exercises`}
+                </div>
+                <div className="text-[11px] font-mono text-[#8993A5]">
+                  {formatDuration(completionSummary.warmupSeconds)}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-white border border-[#142746]/25">
+                <div className="text-[10px] font-black uppercase text-[#8993A5]">Main Workout</div>
+                <div className="text-xs font-extrabold text-[#142746] mt-0.5">
+                  {completionSummary.completedSetsCount} working sets
+                </div>
+                <div className="text-[11px] font-mono text-[#8993A5]">
+                  {formatDuration(completionSummary.mainSeconds)}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-white border border-[#142746]/25">
+                <div className="text-[10px] font-black uppercase text-[#8993A5]">Mobility</div>
+                <div className="text-xs font-extrabold text-[#142746] mt-0.5">
+                  {completionSummary.mobilityStatus === "skipped"
+                    ? "Skipped"
+                    : `${completionSummary.mobilityCompletedExercises}/${completionSummary.mobilityTotalExercises} stretches`}
+                </div>
+                <div className="text-[11px] font-mono text-[#8993A5]">
+                  {formatDuration(completionSummary.mobilitySeconds)}
+                </div>
               </div>
             </div>
 

@@ -18,7 +18,24 @@ import {
   buildInitialExerciseSets,
   getLatestCompletedWorkingSets,
 } from "../src/lib/progression/engine";
-import { Exercise, UserPreferences, WorkoutSessionItem } from "../src/types";
+import {
+  DEFAULT_SYSTEM_PREP_EXERCISES,
+  DEFAULT_SYSTEM_ROUTINES,
+  SYSTEM_ROUTINE_IDS,
+} from "../src/lib/constants/defaultRoutines";
+import {
+  canFinishWorkoutSession,
+  computeMainWorkingVolume,
+  computeStageDurations,
+  createSessionSections,
+  flushRunningSectionTimers,
+  resolveRoutineForStart,
+  resumeActiveSectionTimers,
+  summarizeSessionStages,
+  transitionWorkoutStage,
+  validatePrepSetCompletion,
+} from "../src/lib/workout/lifecycle";
+import { Exercise, PlanDayItem, UserPreferences, WorkoutPlanItem, WorkoutSessionItem } from "../src/types";
 
 const UNIT_ONLY = process.argv.includes("--unit-only");
 
@@ -682,6 +699,158 @@ async function runTests() {
   assert.equal(bwPRs[0].value, 18);
 
   console.log("PASS: Bodyweight, weighted bodyweight & assisted loading tests passed!");
+
+  console.log("\n=== 4. WARM-UP, MAIN WORKOUT & MOBILITY LIFECYCLE TESTS ===");
+  // Verify exact seeded counts (20 warm-up + 22 mobility = 42, 6 sample routines)
+  const warmupPreps = DEFAULT_SYSTEM_PREP_EXERCISES.filter((e) => e.sectionType === "warmup");
+  const mobilityPreps = DEFAULT_SYSTEM_PREP_EXERCISES.filter((e) => e.sectionType === "mobility");
+  assert.equal(warmupPreps.length, 20);
+  assert.equal(mobilityPreps.length, 22);
+  assert.equal(DEFAULT_SYSTEM_ROUTINES.length, 6);
+
+  // Plan/Day routine override priority (planDay > plan > userDefault > systemDefault)
+  const mockPlan: WorkoutPlanItem = {
+    id: "p1",
+    userId: "u1",
+    name: "PPL",
+    isActive: true,
+    warmupRoutineId: SYSTEM_ROUTINE_IDS.FULL_BODY_WARMUP,
+    mobilityRoutineId: SYSTEM_ROUTINE_IDS.FULL_BODY_COOLDOWN,
+    createdAt: new Date(t0).toISOString(),
+    updatedAt: new Date(t0).toISOString(),
+    days: [],
+  };
+  const mockDay: PlanDayItem = {
+    id: "d1",
+    planId: "p1",
+    dayNumber: 1,
+    name: "Upper Push",
+    warmupRoutineId: SYSTEM_ROUTINE_IDS.UPPER_WARMUP,
+    mobilityRoutineId: SYSTEM_ROUTINE_IDS.UPPER_MOBILITY,
+    exercises: [],
+  };
+  const resolvedDayWarmup = resolveRoutineForStart({
+    routineType: "warmup",
+    planDay: mockDay,
+    plan: mockPlan,
+    routines: DEFAULT_SYSTEM_ROUTINES,
+  });
+  assert.equal(resolvedDayWarmup?.id, SYSTEM_ROUTINE_IDS.UPPER_WARMUP);
+
+  // Create 3-stage session starting in warmup
+  const warmupRoutine = DEFAULT_SYSTEM_ROUTINES.find((r) => r.id === SYSTEM_ROUTINE_IDS.UPPER_WARMUP)!;
+  const mobilityRoutine = DEFAULT_SYSTEM_ROUTINES.find((r) => r.id === SYSTEM_ROUTINE_IDS.UPPER_MOBILITY)!;
+  const stageSessId = "sess-3stage-1";
+  let stageSess: WorkoutSessionItem = {
+    id: stageSessId,
+    userId: "u1",
+    name: "Upper Push 3-Stage",
+    startedAt: new Date(t0).toISOString(),
+    durationSeconds: 0,
+    accumulatedElapsedMs: 0,
+    currentSegmentStartedAt: t0,
+    isPaused: false,
+    status: "active",
+    currentStage: "warmup",
+    warmupRoutineId: warmupRoutine.id,
+    mobilityRoutineId: mobilityRoutine.id,
+    totalVolume: 0,
+    sections: createSessionSections({
+      sessionId: stageSessId,
+      now: t0,
+      initialStage: "warmup",
+      warmupRoutine,
+      mobilityRoutine,
+      prepExercises: DEFAULT_SYSTEM_PREP_EXERCISES,
+    }),
+    exercises: [
+      {
+        id: "se-main-1",
+        sessionId: stageSessId,
+        exerciseId: "00000000-0000-0000-0000-000000000101",
+        orderInSession: 1,
+        isCompleted: true,
+        sets: [
+          {
+            id: "main-set-1",
+            sessionExerciseId: "se-main-1",
+            sessionId: stageSessId,
+            exerciseId: "00000000-0000-0000-0000-000000000101",
+            setNumber: 1,
+            setType: "normal",
+            weight: 80,
+            reps: 8,
+            isCompleted: true,
+          },
+        ],
+      },
+    ],
+  };
+
+  // Unilateral Left & Right sets created automatically for Thoracic Rotations & Doorway Chest Stretch
+  const warmupSec0 = stageSess.sections!.find((s) => s.sectionType === "warmup")!;
+  const thoracicEx = warmupSec0.exercises.find((e) => e.exerciseName === "Thoracic Rotations")!;
+  assert.deepEqual(
+    thoracicEx.sets.map((s) => s.side),
+    ["left", "right"]
+  );
+  // Bodyweight warm-up passes validation with reps alone (weight is null)
+  assert.equal(validatePrepSetCompletion(thoracicEx, thoracicEx.sets[0]).valid, true);
+  assert.equal(thoracicEx.sets[0].weight, null);
+
+  // Cannot finish before resolving all 3 stages
+  assert.equal(canFinishWorkoutSession(stageSess), false);
+
+  // Spend 120s in warm-up -> complete_warmup -> moves to main
+  stageSess = transitionWorkoutStage(stageSess, { type: "complete_warmup" }, t0 + 120_000);
+  assert.equal(stageSess.currentStage, "main");
+  assert.equal(stageSess.sections!.find((s) => s.sectionType === "warmup")!.status, "completed");
+  assert.equal(stageSess.sections!.find((s) => s.sectionType === "main")!.status, "active");
+  assert.equal(canFinishWorkoutSession(stageSess), false);
+
+  // Spend 300s in main, pause for 60s, resume, spend 60s more -> complete_main -> moves to mobility
+  stageSess = {
+    ...stageSess,
+    status: "paused",
+    isPaused: true,
+    accumulatedElapsedMs: 420_000,
+    currentSegmentStartedAt: null,
+    sections: flushRunningSectionTimers(stageSess.sections, stageSess, t0 + 420_000),
+  };
+  stageSess = {
+    ...stageSess,
+    status: "active",
+    isPaused: false,
+    currentSegmentStartedAt: t0 + 480_000,
+    sections: resumeActiveSectionTimers(stageSess.sections, "main", t0 + 480_000),
+  };
+  stageSess = transitionWorkoutStage(stageSess, { type: "complete_main" }, t0 + 540_000);
+  assert.equal(stageSess.currentStage, "mobility");
+
+  // Backward revisit to warmup does NOT lose main or warmup sets or alter skip status
+  stageSess = transitionWorkoutStage(stageSess, { type: "revisit_stage", stage: "warmup" }, t0 + 545_000);
+  assert.equal(stageSess.currentStage, "warmup");
+  assert.equal(stageSess.exercises[0].sets[0].isCompleted, true);
+  assert.equal(canFinishWorkoutSession(stageSess), false);
+
+  // Return to mobility & explicitly skip mobility -> moves to ready_to_finish & records skipped (NOT completed)
+  stageSess = transitionWorkoutStage(stageSess, { type: "skip_mobility", reason: "Time constraint" }, t0 + 550_000);
+  assert.equal(stageSess.currentStage, "ready_to_finish");
+  assert.equal(stageSess.sections!.find((s) => s.sectionType === "mobility")!.status, "skipped");
+  assert.equal(canFinishWorkoutSession(stageSess), true);
+
+  // Validate per-stage durations and isolated main working volume
+  const durs = computeStageDurations(stageSess, t0 + 550_000);
+  assert.equal(durs.warmupSeconds, 125); // 120s initial + 5s during revisit
+  assert.equal(durs.mainSeconds, 360); // 300s + 60s (excluding 60s pause)
+  assert.equal(durs.mobilitySeconds, 5); // 5s before revisit to warmup
+  assert.equal(computeMainWorkingVolume(stageSess.exercises), 640); // 80 * 8 ONLY
+
+  const summary = summarizeSessionStages(stageSess, t0 + 550_000);
+  assert.equal(summary.warmupStatus, "completed");
+  assert.equal(summary.mobilityStatus, "skipped");
+  assert.equal(summary.mainWorkingVolume, 640);
+  console.log("PASS: Warm-up, Main Workout & Mobility lifecycle unit tests passed!");
 
   if (UNIT_ONLY) {
     console.log("\n=== LIVE WORKOUT UNIT TESTS PASSED (--unit-only; DB tests skipped) ===");

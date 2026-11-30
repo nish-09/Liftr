@@ -23,6 +23,11 @@ interface PlanStore {
   removeDayFromPlan: (planId: string, dayId: string) => void;
   duplicateDayInPlan: (planId: string, dayId: string) => void;
   updateDayName: (planId: string, dayId: string, name: string) => void;
+  updateDayRoutines: (
+    planId: string,
+    dayId: string,
+    routines: { warmupRoutineId?: string | null; mobilityRoutineId?: string | null }
+  ) => void;
   addExerciseToDay: (
     planId: string,
     dayId: string,
@@ -237,6 +242,22 @@ export const usePlanStore = create<PlanStore>()(
             return {
               ...p,
               days: p.days.map((d) => (d.id === dayId ? { ...d, name } : d)),
+            };
+          }),
+        }));
+
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
+      },
+
+      updateDayRoutines: (planId, dayId, routines) => {
+        set((state) => ({
+          plans: state.plans.map((p) => {
+            if (p.id !== planId) return p;
+            return {
+              ...p,
+              days: p.days.map((d) => (d.id === dayId ? { ...d, ...routines } : d)),
+              updatedAt: new Date().toISOString(),
             };
           }),
         }));

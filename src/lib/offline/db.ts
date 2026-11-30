@@ -18,7 +18,11 @@ export type SyncEntityType =
   | "activity_log"
   | "activity_log_delete"
   | "saved_meal"
-  | "saved_meal_delete";
+  | "saved_meal_delete"
+  | "prep_exercise"
+  | "prep_exercise_delete"
+  | "workout_routine"
+  | "workout_routine_delete";
 
 interface LiftrDB extends DBSchema {
   active_workout: {

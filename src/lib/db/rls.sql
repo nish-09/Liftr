@@ -386,3 +386,120 @@ CREATE INDEX IF NOT EXISTS idx_water_logs_user_date ON water_logs(user_id, log_d
 CREATE INDEX IF NOT EXISTS idx_activity_logs_user_date ON activity_logs(user_id, activity_date DESC);
 CREATE INDEX IF NOT EXISTS idx_saved_meals_user ON saved_meals(user_id);
 CREATE INDEX IF NOT EXISTS idx_saved_meal_items_meal ON saved_meal_items(saved_meal_id);
+
+-- Warm-up & Mobility Lifecycle RLS Policies
+ALTER TABLE prep_exercises ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workout_routines ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workout_routine_exercises ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workout_session_sections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workout_section_exercises ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workout_section_set_logs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "View system or own prep exercises" ON prep_exercises;
+CREATE POLICY "View system or own prep exercises" ON prep_exercises
+  FOR SELECT USING (is_system = true OR auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Manage own custom prep exercises" ON prep_exercises;
+CREATE POLICY "Manage own custom prep exercises" ON prep_exercises
+  FOR ALL USING (auth.uid() = user_id AND is_system = false)
+  WITH CHECK (auth.uid() = user_id AND is_system = false);
+
+DROP POLICY IF EXISTS "View system or own workout routines" ON workout_routines;
+CREATE POLICY "View system or own workout routines" ON workout_routines
+  FOR SELECT USING (is_system = true OR auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Manage own workout routines" ON workout_routines;
+CREATE POLICY "Manage own workout routines" ON workout_routines
+  FOR ALL USING (auth.uid() = user_id AND is_system = false)
+  WITH CHECK (auth.uid() = user_id AND is_system = false);
+
+DROP POLICY IF EXISTS "View routine exercises for accessible routines" ON workout_routine_exercises;
+CREATE POLICY "View routine exercises for accessible routines" ON workout_routine_exercises
+  FOR SELECT USING (
+    EXISTS (
+      SELECT 1 FROM workout_routines
+      WHERE workout_routines.id = workout_routine_exercises.routine_id
+        AND (workout_routines.is_system = true OR workout_routines.user_id = auth.uid())
+    )
+  );
+
+DROP POLICY IF EXISTS "Manage own routine exercises" ON workout_routine_exercises;
+CREATE POLICY "Manage own routine exercises" ON workout_routine_exercises
+  FOR ALL USING (
+    EXISTS (
+      SELECT 1 FROM workout_routines
+      WHERE workout_routines.id = workout_routine_exercises.routine_id
+        AND workout_routines.user_id = auth.uid()
+        AND workout_routines.is_system = false
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM workout_routines
+      WHERE workout_routines.id = workout_routine_exercises.routine_id
+        AND workout_routines.user_id = auth.uid()
+        AND workout_routines.is_system = false
+    )
+  );
+
+DROP POLICY IF EXISTS "Manage own workout session sections" ON workout_session_sections;
+CREATE POLICY "Manage own workout session sections" ON workout_session_sections
+  FOR ALL USING (
+    EXISTS (
+      SELECT 1 FROM workout_sessions
+      WHERE workout_sessions.id = workout_session_sections.session_id
+        AND workout_sessions.user_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM workout_sessions
+      WHERE workout_sessions.id = workout_session_sections.session_id
+        AND workout_sessions.user_id = auth.uid()
+    )
+  );
+
+DROP POLICY IF EXISTS "Manage own workout section exercises" ON workout_section_exercises;
+CREATE POLICY "Manage own workout section exercises" ON workout_section_exercises
+  FOR ALL USING (
+    EXISTS (
+      SELECT 1 FROM workout_sessions
+      WHERE workout_sessions.id = workout_section_exercises.session_id
+        AND workout_sessions.user_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM workout_sessions
+      WHERE workout_sessions.id = workout_section_exercises.session_id
+        AND workout_sessions.user_id = auth.uid()
+    )
+  );
+
+DROP POLICY IF EXISTS "Manage own workout section set logs" ON workout_section_set_logs;
+CREATE POLICY "Manage own workout section set logs" ON workout_section_set_logs
+  FOR ALL USING (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1 FROM workout_sessions
+      WHERE workout_sessions.id = workout_section_set_logs.session_id
+        AND workout_sessions.user_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1 FROM workout_sessions
+      WHERE workout_sessions.id = workout_section_set_logs.session_id
+        AND workout_sessions.user_id = auth.uid()
+    )
+  );
+
+CREATE INDEX IF NOT EXISTS idx_prep_exercises_user_type ON prep_exercises(user_id, section_type);
+CREATE INDEX IF NOT EXISTS idx_workout_routines_user_type ON workout_routines(user_id, routine_type);
+CREATE INDEX IF NOT EXISTS idx_workout_routine_exercises_routine ON workout_routine_exercises(routine_id, order_index);
+CREATE INDEX IF NOT EXISTS idx_workout_session_sections_session ON workout_session_sections(session_id);
+CREATE INDEX IF NOT EXISTS idx_workout_section_exercises_section ON workout_section_exercises(section_id, order_index);
+CREATE INDEX IF NOT EXISTS idx_workout_section_exercises_session ON workout_section_exercises(session_id);
+CREATE INDEX IF NOT EXISTS idx_workout_section_set_logs_ex ON workout_section_set_logs(section_exercise_id, set_number);
+CREATE INDEX IF NOT EXISTS idx_workout_section_set_logs_session ON workout_section_set_logs(session_id);

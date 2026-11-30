@@ -7,10 +7,16 @@ import { usePreferencesStore, DEFAULT_USER_PREFERENCES } from "@/stores/usePrefe
 import { useNutritionStore, DEFAULT_NUTRITION_TARGETS } from "@/stores/useNutritionStore";
 import { useWaterStore, DEFAULT_WATER_TARGET_ML } from "@/stores/useWaterStore";
 import { useActivityStore, DEFAULT_STEP_TARGET } from "@/stores/useActivityStore";
+import { useRoutineStore } from "@/stores/useRoutineStore";
 import { clearAllOfflineData } from "@/lib/offline/db";
 import { clearHydrationCache } from "@/lib/sync/hydration";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
 import { DEFAULT_VERIFIED_FOODS } from "@/lib/constants/defaultFoods";
+import {
+  DEFAULT_SYSTEM_PREP_EXERCISES,
+  DEFAULT_SYSTEM_ROUTINES,
+  SYSTEM_ROUTINE_IDS,
+} from "@/lib/constants/defaultRoutines";
 
 const OWNER_UID_KEY = "liftr_session_owner_uid";
 
@@ -24,6 +30,7 @@ const PERSISTED_STORE_KEYS = [
   "liftr-nutrition-storage",
   "liftr-water-storage",
   "liftr-activity-storage",
+  "liftr-routines-storage",
 ];
 
 /**
@@ -107,6 +114,12 @@ export function clearAllUserBrowserData(options?: { clearIndexedDB?: boolean }):
       stepLogs: [],
       activityLogs: [],
       defaultStepTarget: DEFAULT_STEP_TARGET,
+    });
+    useRoutineStore.setState({
+      prepExercises: DEFAULT_SYSTEM_PREP_EXERCISES,
+      routines: DEFAULT_SYSTEM_ROUTINES,
+      defaultWarmupRoutineId: SYSTEM_ROUTINE_IDS.FULL_BODY_WARMUP,
+      defaultMobilityRoutineId: SYSTEM_ROUTINE_IDS.FULL_BODY_COOLDOWN,
     });
   } catch {
     // Ignore store reset errors
