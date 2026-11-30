@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
+import { normalizeAuthErrorMessage } from "@/lib/security/redirects";
 import { ArrowRight, Eye, EyeOff } from "lucide-react";
 import { LiftrLogo } from "@/components/common/LiftrLogo";
 
@@ -20,8 +21,8 @@ export default function ResetPasswordPage() {
     e.preventDefault();
     if (loading) return;
 
-    if (password.length < 6) {
-      setError("Password must contain at least 6 characters.");
+    if (password.length < 6 || password.length > 128) {
+      setError("Password must be between 6 and 128 characters.");
       return;
     }
 
@@ -40,7 +41,7 @@ export default function ResetPasswordPage() {
       });
 
       if (updateError) {
-        setError(updateError.message);
+        setError(normalizeAuthErrorMessage("reset_password", updateError));
         setLoading(false);
       } else {
         router.push("/overview");

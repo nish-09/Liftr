@@ -1,6 +1,7 @@
 "use server";
 
 import { createClient } from "@/lib/supabase/server";
+import { normalizeAuthErrorMessage } from "@/lib/security/redirects";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
@@ -42,7 +43,7 @@ export async function signUp(formData: FormData): Promise<AuthResponse> {
   });
 
   if (error) {
-    return { error: error.message };
+    return { error: normalizeAuthErrorMessage("signup", error) };
   }
 
   revalidatePath("/", "layout");
@@ -113,7 +114,7 @@ export async function resetPassword(formData: FormData): Promise<AuthResponse> {
   });
 
   if (error) {
-    return { error: error.message };
+    return { error: normalizeAuthErrorMessage("reset_password", error) };
   }
 
   revalidatePath("/", "layout");

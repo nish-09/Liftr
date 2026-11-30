@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
+import { normalizeAuthErrorMessage } from "@/lib/security/redirects";
 import { ArrowRight, CheckCircle2, Eye, EyeOff } from "lucide-react";
 import { LiftrLogo } from "@/components/common/LiftrLogo";
 
@@ -38,8 +39,8 @@ export default function SignUpPage() {
       return;
     }
 
-    if (!password || password.length < 6) {
-      setError("Password must contain at least 6 characters.");
+    if (!password || password.length < 6 || password.length > 128) {
+      setError("Password must be between 6 and 128 characters.");
       return;
     }
 
@@ -61,7 +62,7 @@ export default function SignUpPage() {
       });
 
       if (signUpError) {
-        setError(signUpError.message);
+        setError(normalizeAuthErrorMessage("signup", signUpError));
         setLoading(false);
         return;
       }

@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
+import { normalizeAuthErrorMessage } from "@/lib/security/redirects";
 import { ArrowRight, Eye, EyeOff } from "lucide-react";
 import { LiftrLogo } from "@/components/common/LiftrLogo";
 
@@ -55,16 +56,7 @@ export default function LoginPage() {
       });
 
       if (authError) {
-        if (
-          authError.message.toLowerCase().includes("invalid login credentials") ||
-          authError.message.toLowerCase().includes("invalid grant")
-        ) {
-          setError("Invalid email or password. Please verify your credentials or create an account.");
-        } else if (authError.message.toLowerCase().includes("email not confirmed")) {
-          setError("Email not verified yet. Please check your inbox for the confirmation link.");
-        } else {
-          setError(authError.message);
-        }
+        setError(normalizeAuthErrorMessage("signin", authError));
         setLoading(false);
         return;
       }
