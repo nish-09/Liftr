@@ -9,6 +9,21 @@ import {
   WorkoutPlanItem,
 } from "@/types";
 import { resolveExerciseLoadingType } from "@/lib/config/exerciseConfig";
+import { MAX_CSV_IMPORT_ROWS } from "@/lib/validation/schemas";
+
+const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function triggerBlobDownload(content: string, mimeType: string, filename: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const objectUrl = URL.createObjectURL(blob);
+  const downloadAnchor = document.createElement("a");
+  downloadAnchor.setAttribute("href", objectUrl);
+  downloadAnchor.setAttribute("download", filename);
+  document.body.appendChild(downloadAnchor);
+  downloadAnchor.click();
+  downloadAnchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
 
 export interface FullBackupData {
   version: string;
@@ -24,15 +39,11 @@ export interface FullBackupData {
  * Generates and downloads a complete JSON backup of the user's data
  */
 export function downloadJSONBackup(data: FullBackupData) {
-  const jsonString = `data:text/json;charset=utf-8,${encodeURIComponent(
-    JSON.stringify(data, null, 2)
-  )}`;
-  const downloadAnchor = document.createElement("a");
-  downloadAnchor.setAttribute("href", jsonString);
-  downloadAnchor.setAttribute("download", `liftr-backup-${new Date().toISOString().split("T")[0]}.json`);
-  document.body.appendChild(downloadAnchor);
-  downloadAnchor.click();
-  downloadAnchor.remove();
+  triggerBlobDownload(
+    JSON.stringify(data, null, 2),
+    "application/json;charset=utf-8",
+    `liftr-backup-${new Date().toISOString().split("T")[0]}.json`
+  );
 }
 
 /**
@@ -87,13 +98,11 @@ export function downloadWorkoutsCSV(sessions: WorkoutSessionItem[], exercises: E
     });
   });
 
-  const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(rows.join("\n"));
-  const downloadAnchor = document.createElement("a");
-  downloadAnchor.setAttribute("href", csvContent);
-  downloadAnchor.setAttribute("download", `liftr-workouts-${new Date().toISOString().split("T")[0]}.csv`);
-  document.body.appendChild(downloadAnchor);
-  downloadAnchor.click();
-  downloadAnchor.remove();
+  triggerBlobDownload(
+    rows.join("\n"),
+    "text/csv;charset=utf-8",
+    `liftr-workouts-${new Date().toISOString().split("T")[0]}.csv`
+  );
 }
 
 /**
@@ -124,21 +133,23 @@ export function parseCSV(csvText: string): { headers: string[]; rows: Record<str
     return result;
   };
 
-  const headers = parseLine(lines[0]);
+  const headers = parseLine(lines[0]).map((h) => h.slice(0, 120));
   const rows: Record<string, string>[] = [];
+  const rowCap = Math.min(lines.length, MAX_CSV_IMPORT_ROWS + 1);
 
-  for (let i = 1; i < lines.length; i++) {
+  for (let i = 1; i < rowCap; i++) {
     const values = parseLine(lines[i]);
     if (values.length >= headers.length) {
       const rowObj: Record<string, string> = {};
       headers.forEach((h, idx) => {
-        rowObj[h] = values[idx] || "";
+        if (!h || FORBIDDEN_RECORD_KEYS.has(h)) return;
+        rowObj[h] = (values[idx] || "").slice(0, 1000);
       });
       rows.push(rowObj);
     }
   }
 
-  return { headers, rows };
+  return { headers: headers.filter((h) => h && !FORBIDDEN_RECORD_KEYS.has(h)), rows };
 }
 
 const SET_ORDINAL_LABELS = [
@@ -220,8 +231,8 @@ export function formatSheetWeight(
 function escapeCSVCell(val: string | number | null | undefined): string {
   if (val === null || val === undefined) return "";
   let str = String(val);
-  // Neutralize spreadsheet formula injection (=, +, -, @, tab, CR)
-  if (/^[=+\-@\t\r]/.test(str)) {
+  // Neutralize spreadsheet formula injection even when preceded by whitespace/NBSP
+  if (/^(?:[\s\u00A0]*)[=+\-@\t\r]/.test(str)) {
     str = `'${str}`;
   }
   if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
@@ -311,16 +322,11 @@ export function downloadWorkoutSheetCSV(
     });
   });
 
-  const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(lines.join("\n"));
-  const downloadAnchor = document.createElement("a");
-  downloadAnchor.setAttribute("href", csvContent);
-  downloadAnchor.setAttribute(
-    "download",
+  triggerBlobDownload(
+    lines.join("\n"),
+    "text/csv;charset=utf-8",
     `liftr-workout-history-sheet-${new Date().toISOString().split("T")[0]}.csv`
   );
-  document.body.appendChild(downloadAnchor);
-  downloadAnchor.click();
-  downloadAnchor.remove();
 }
 
 export interface ParsedSheetExerciseRow {
@@ -367,7 +373,7 @@ function splitCSVRow(line: string): string[] {
  * Parses a multi-day workout sheet CSV (DAY 1, Exercise, Sets, Reps, Rest (Seconds), Weight, First Set Reps..., Note).
  */
 export function parseWorkoutSheetCSV(csvText: string): ParsedSheetDayBlock[] {
-  const lines = csvText.split(/\r?\n/);
+  const lines = csvText.split(/\r?\n/).slice(0, MAX_CSV_IMPORT_ROWS + 50);
   const blocks: ParsedSheetDayBlock[] = [];
   let currentBlock: ParsedSheetDayBlock | null = null;
   let colMap: {

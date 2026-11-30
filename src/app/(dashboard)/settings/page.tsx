@@ -13,6 +13,7 @@ import {
   downloadWorkoutsCSV,
   parseCSV,
 } from "@/lib/export/dataHandler";
+import { csvWorkoutRowSchema } from "@/lib/validation/schemas";
 import { PageHeader, PastelCard } from "@/components/ui/DesignSystem";
 import {
   Settings as SettingsIcon,
@@ -152,9 +153,29 @@ export default function SettingsPage() {
       exercises.map((ex) => [ex.name.toLowerCase(), ex])
     );
 
+    let skippedInvalidRows = 0;
     csvPreview.rows.forEach((row) => {
-      const date = row["Date"] || row["date"] || new Date().toISOString().split("T")[0];
-      const workoutName = row["Workout Name"] || row["workout_name"] || "Imported Workout";
+      const rawDate = (row["Date"] || row["date"] || new Date().toISOString().split("T")[0]).trim();
+      const rawWorkoutName = (row["Workout Name"] || row["workout_name"] || "Imported Workout").trim();
+      const rawExName = (row["Exercise Name"] || row["exercise"] || "Imported Exercise").trim();
+      const rawWeight = parseFloat(row["Weight (kg)"] || row["weight"] || "0");
+      const rawReps = parseInt(row["Reps"] || row["reps"] || "0", 10);
+
+      const parsedRow = csvWorkoutRowSchema.safeParse({
+        date: rawDate,
+        workoutName: rawWorkoutName,
+        exerciseName: rawExName,
+        weight: Number.isFinite(rawWeight) ? rawWeight : 0,
+        reps: Number.isFinite(rawReps) ? rawReps : 0,
+        setNumber: 1,
+      });
+
+      if (!parsedRow.success) {
+        skippedInvalidRows++;
+        return;
+      }
+
+      const { date, workoutName, exerciseName: exName, weight, reps } = parsedRow.data;
       const key = `${date}_${workoutName}`;
 
       if (!workoutGroups[key]) {
@@ -171,7 +192,6 @@ export default function SettingsPage() {
         };
       }
 
-      const exName = row["Exercise Name"] || row["exercise"] || "Imported Exercise";
       let matchedEx = resolvedExercises.get(exName.toLowerCase());
       if (!matchedEx) {
         matchedEx = addExercise({
@@ -204,12 +224,14 @@ export default function SettingsPage() {
         workoutGroups[key].exercises.push(sessionEx);
       }
 
-      const weight = parseFloat(row["Weight (kg)"] || row["weight"] || "0") || 0;
-      const reps = parseInt(row["Reps"] || row["reps"] || "0", 10) || 0;
-      const setNum = parseInt(
+      const parsedSetNum = parseInt(
         row["Set Number"] || row["set"] || String(sessionEx.sets.length + 1),
         10
       );
+      const setNum =
+        Number.isFinite(parsedSetNum) && parsedSetNum >= 1 && parsedSetNum <= 100
+          ? parsedSetNum
+          : sessionEx.sets.length + 1;
 
       sessionEx.sets.push({
         id: `set-${crypto.randomUUID()}`,
@@ -229,7 +251,11 @@ export default function SettingsPage() {
     const importedWorkouts = Object.values(workoutGroups);
     importedWorkouts.forEach((w) => addCompletedSession(w));
 
-    setImportStatus(`Successfully imported ${importedWorkouts.length} workout sessions!`);
+    setImportStatus(
+      skippedInvalidRows > 0
+        ? `Imported ${importedWorkouts.length} workout sessions (${skippedInvalidRows} invalid rows skipped).`
+        : `Successfully imported ${importedWorkouts.length} workout sessions!`
+    );
     setCsvPreview(null);
   }
 

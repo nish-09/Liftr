@@ -116,10 +116,15 @@ export async function deleteCustomFoodFromSupabase(
 
   try {
     const supabase = createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
     const { error } = await supabase
       .from("food_items")
       .delete()
       .eq("id", id)
+      .eq("user_id", user.id)
       .eq("is_verified", false);
     if (error) throw new Error(error.message);
     return true;
@@ -222,7 +227,15 @@ export async function deleteMealLogItemFromSupabase(
 
   try {
     const supabase = createClient();
-    const { error } = await supabase.from("meal_log_items").delete().eq("id", id);
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
+    const { error } = await supabase
+      .from("meal_log_items")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", user.id);
     if (error) throw new Error(error.message);
     return true;
   } catch (err) {
@@ -249,7 +262,15 @@ export async function deleteMealLogFromSupabase(
 
   try {
     const supabase = createClient();
-    const { error } = await supabase.from("meal_logs").delete().eq("id", id);
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
+    const { error } = await supabase
+      .from("meal_logs")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", user.id);
     if (error) throw new Error(error.message);
     return true;
   } catch (err) {
@@ -347,7 +368,15 @@ export async function deleteSavedMealFromSupabase(
 
   try {
     const supabase = createClient();
-    const { error } = await supabase.from("saved_meals").delete().eq("id", id);
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
+    const { error } = await supabase
+      .from("saved_meals")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", user.id);
     if (error) throw new Error(error.message);
     return true;
   } catch (err) {
@@ -480,7 +509,15 @@ export async function deleteWaterLogFromSupabase(
 
   try {
     const supabase = createClient();
-    const { error } = await supabase.from("water_logs").delete().eq("id", id);
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
+    const { error } = await supabase
+      .from("water_logs")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", user.id);
     if (error) throw new Error(error.message);
     return true;
   } catch (err) {
@@ -680,7 +717,15 @@ export async function deleteActivityLogFromSupabase(
 
   try {
     const supabase = createClient();
-    const { error } = await supabase.from("activity_logs").delete().eq("id", id);
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
+    const { error } = await supabase
+      .from("activity_logs")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", user.id);
     if (error) throw new Error(error.message);
     return true;
   } catch (err) {

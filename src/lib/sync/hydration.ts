@@ -24,6 +24,7 @@ import {
   saveActiveWorkoutOffline,
 } from "@/lib/offline/db";
 import { resolveActiveWorkoutRecovery } from "@/lib/sync/workoutRecovery";
+import { isValidUuid } from "@/lib/validation/schemas";
 import {
   WorkoutPlanItem,
   WorkoutSessionItem,
@@ -275,7 +276,9 @@ export async function hydrateAllUserData(
   userId: string,
   options?: { force?: boolean }
 ): Promise<HydrationResult> {
-  if (!userId) return { success: false, errorType: "auth", error: "No userId provided" };
+  if (!isValidUuid(userId)) {
+    return { success: false, errorType: "auth", error: "Invalid authenticated user identifier" };
+  }
 
   if (!options?.force) {
     const lastSuccessAt = lastHydratedAtByUser.get(userId);

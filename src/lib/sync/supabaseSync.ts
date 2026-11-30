@@ -6,6 +6,7 @@ import {
 } from "@/lib/offline/db";
 import { flushNutritionOfflineOperation } from "@/lib/sync/nutritionSync";
 import { flushRoutineOfflineOperation } from "@/lib/sync/routineSync";
+import { isValidUuid, validateOfflineOperationPayload } from "@/lib/validation/schemas";
 import {
   WorkoutPlanItem,
   WorkoutSessionItem,
@@ -120,18 +121,30 @@ export async function syncWorkoutPlanToSupabase(plan: WorkoutPlanItem): Promise<
 
 export async function deleteWorkoutPlanFromSupabase(planId: string): Promise<void> {
   const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return;
   const id = ensureUUID(planId);
-  await supabase.from("workout_plans").delete().eq("id", id);
+  await supabase.from("workout_plans").delete().eq("id", id).eq("user_id", user.id);
 }
 
 export async function deletePlanDayFromSupabase(dayId: string): Promise<void> {
   const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return;
   const id = ensureUUID(dayId);
   await supabase.from("plan_days").delete().eq("id", id);
 }
 
 export async function deletePlanExerciseFromSupabase(peId: string): Promise<void> {
   const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return;
   const id = ensureUUID(peId);
   await supabase.from("plan_exercises").delete().eq("id", id);
 }
@@ -376,8 +389,12 @@ export const syncCompletedSessionToSupabase = syncWorkoutSessionToSupabase;
 
 export async function deleteWorkoutSessionFromSupabase(sessionId: string): Promise<void> {
   const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return;
   const id = ensureUUID(sessionId);
-  await supabase.from("workout_sessions").delete().eq("id", id);
+  await supabase.from("workout_sessions").delete().eq("id", id).eq("user_id", user.id);
 }
 
 /**
@@ -447,8 +464,12 @@ export async function syncWeightLogToSupabase(log: WeightLogItem): Promise<boole
 
 export async function deleteWeightLogFromSupabase(logId: string): Promise<void> {
   const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return;
   const id = ensureUUID(logId);
-  await supabase.from("weight_logs").delete().eq("id", id);
+  await supabase.from("weight_logs").delete().eq("id", id).eq("user_id", user.id);
 }
 
 /**
@@ -601,8 +622,17 @@ export async function syncCustomExerciseToSupabase(ex: Exercise): Promise<boolea
 
 export async function deleteCustomExerciseFromSupabase(exId: string): Promise<void> {
   const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return;
   const id = ensureUUID(exId);
-  await supabase.from("exercises").delete().eq("id", id);
+  await supabase
+    .from("exercises")
+    .delete()
+    .eq("id", id)
+    .eq("user_id", user.id)
+    .eq("is_system", false);
 }
 
 /**
@@ -644,14 +674,34 @@ export async function syncPersonalRecordToSupabase(pr: PersonalRecordItem): Prom
  * Replays pending IndexedDB operations safely in FIFO order using idempotent upserts.
  */
 export async function flushOfflineSyncQueue(expectedUserId: string): Promise<number> {
-  if (!expectedUserId) return 0;
+  if (!isValidUuid(expectedUserId)) return 0;
   if (typeof navigator !== "undefined" && !navigator.onLine) return 0;
+
+  // Revalidate active authenticated session server-side via Supabase before replaying any queue items
+  const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user || user.id !== expectedUserId) return 0;
 
   const pending = await getPendingSyncOperations(expectedUserId);
   if (pending.length === 0) return 0;
 
   let syncedCount = 0;
   for (const op of pending) {
+    // Reject and purge any tampered or cross-user IndexedDB payload before touching Supabase
+    if (op.userId !== user.id) {
+      await removeSyncOperation(op.id);
+      continue;
+    }
+
+    const validation = validateOfflineOperationPayload(op.entityType, user.id, op.payload);
+    if (!validation.valid) {
+      console.warn(`Rejected tampered/invalid offline sync op (${op.entityType}):`, validation.reason);
+      await removeSyncOperation(op.id);
+      continue;
+    }
+
     try {
       let ok = false;
       if (op.entityType === "workout") {
@@ -676,7 +726,7 @@ export async function flushOfflineSyncQueue(expectedUserId: string): Promise<num
         syncedCount++;
       }
     } catch {
-      // Keep failed operation in queue for next retry
+      // Keep failed transient network operation in queue for next retry
     }
   }
 
