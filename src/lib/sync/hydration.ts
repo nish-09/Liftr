@@ -5,7 +5,12 @@ import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useBodyStore } from "@/stores/useBodyStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { useNutritionStore } from "@/stores/useNutritionStore";
+import { useWaterStore } from "@/stores/useWaterStore";
+import { useActivityStore } from "@/stores/useActivityStore";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
+import { DEFAULT_VERIFIED_FOODS } from "@/lib/constants/defaultFoods";
+import { getLocalDateString, shiftLocalDate } from "@/lib/nutrition/dates";
 import { flushOfflineSyncQueue, syncWorkoutSessionToSupabase } from "@/lib/sync/supabaseSync";
 import {
   clearActiveWorkoutOffline,
@@ -26,6 +31,22 @@ import {
   SetLogItem,
   PlanDayItem,
   PlanExerciseItem,
+  FoodItem,
+  FoodCategory,
+  ServingUnit,
+  MealLog,
+  MealLogItem,
+  MealType,
+  NutritionTargets,
+  NutritionGoalType,
+  ActivityLevel,
+  SavedMeal,
+  SavedMealItem,
+  WaterLogItem,
+  DailyStepLog,
+  StepSource,
+  ActivityLogItem,
+  ActivityType,
 } from "@/types";
 
 export type HydrationErrorType = "network" | "auth" | "timeout" | "unknown";
@@ -238,6 +259,7 @@ async function performHydration(userId: string): Promise<HydrationResult> {
     await flushOfflineSyncQueue(userId);
 
     const supabase = createClient();
+    const ninetyDaysAgoDate = shiftLocalDate(getLocalDateString(), -90);
 
     const [
       prefsRes,
@@ -248,6 +270,14 @@ async function performHydration(userId: string): Promise<HydrationResult> {
       sessionsRes,
       prsRes,
       customExercisesRes,
+      foodsRes,
+      mealLogsRes,
+      nutritionTargetsRes,
+      savedMealsRes,
+      waterLogsRes,
+      waterTargetsRes,
+      stepLogsRes,
+      activityLogsRes,
     ] = await withTimeout(
       Promise.all([
         supabase.from("user_preferences").select("*").eq("user_id", userId).maybeSingle(),
@@ -308,6 +338,96 @@ async function performHydration(userId: string): Promise<HydrationResult> {
           .limit(INITIAL_SESSION_LIMIT),
         supabase.from("personal_records").select("*").eq("user_id", userId),
         supabase.from("exercises").select("*").eq("user_id", userId).eq("is_system", false),
+        supabase
+          .from("food_items")
+          .select("*")
+          .or(`and(is_verified.eq.true,user_id.is.null),user_id.eq.${userId}`),
+        supabase
+          .from("meal_logs")
+          .select(`
+            id,
+            user_id,
+            log_date,
+            meal_type,
+            notes,
+            created_at,
+            updated_at,
+            meal_log_items (
+              id,
+              meal_log_id,
+              user_id,
+              food_item_id,
+              food_name_snapshot,
+              brand_snapshot,
+              quantity,
+              serving_unit,
+              calories_snapshot,
+              protein_snapshot,
+              carbohydrates_snapshot,
+              fat_snapshot,
+              fibre_snapshot,
+              sugar_snapshot,
+              saturated_fat_snapshot,
+              sodium_snapshot,
+              logged_at,
+              created_at,
+              updated_at
+            )
+          `)
+          .eq("user_id", userId)
+          .gte("log_date", ninetyDaysAgoDate)
+          .order("log_date", { ascending: false }),
+        supabase.from("nutrition_targets").select("*").eq("user_id", userId).maybeSingle(),
+        supabase
+          .from("saved_meals")
+          .select(`
+            id,
+            user_id,
+            name,
+            description,
+            default_meal_type,
+            created_at,
+            updated_at,
+            saved_meal_items (
+              id,
+              saved_meal_id,
+              user_id,
+              food_item_id,
+              food_name_snapshot,
+              brand_snapshot,
+              quantity,
+              serving_unit,
+              calories_snapshot,
+              protein_snapshot,
+              carbohydrates_snapshot,
+              fat_snapshot,
+              fibre_snapshot,
+              sugar_snapshot,
+              saturated_fat_snapshot,
+              sodium_snapshot
+            )
+          `)
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("water_logs")
+          .select("*")
+          .eq("user_id", userId)
+          .gte("log_date", ninetyDaysAgoDate)
+          .order("logged_at", { ascending: false }),
+        supabase.from("water_targets").select("*").eq("user_id", userId).maybeSingle(),
+        supabase
+          .from("daily_step_logs")
+          .select("*")
+          .eq("user_id", userId)
+          .gte("log_date", ninetyDaysAgoDate)
+          .order("log_date", { ascending: false }),
+        supabase
+          .from("activity_logs")
+          .select("*")
+          .eq("user_id", userId)
+          .gte("activity_date", ninetyDaysAgoDate)
+          .order("activity_date", { ascending: false }),
       ]),
       HYDRATION_TIMEOUT_MS
     );
@@ -320,7 +440,15 @@ async function performHydration(userId: string): Promise<HydrationResult> {
       plansRes.error ||
       sessionsRes.error ||
       prsRes.error ||
-      customExercisesRes.error;
+      customExercisesRes.error ||
+      foodsRes.error ||
+      mealLogsRes.error ||
+      nutritionTargetsRes.error ||
+      savedMealsRes.error ||
+      waterLogsRes.error ||
+      waterTargetsRes.error ||
+      stepLogsRes.error ||
+      activityLogsRes.error;
 
     if (firstQueryError) {
       throw new Error(firstQueryError.message || "Supabase hydration failed");
@@ -329,6 +457,7 @@ async function performHydration(userId: string): Promise<HydrationResult> {
     // --- 1. HYDRATE PREFERENCES STORE ---
     if (prefsRes.data) {
       const pr = prefsRes.data as Record<string, unknown>;
+      const defaultStepTarget = Number(pr.default_step_target) || 10000;
       const parsedPrefs: UserPreferences = {
         id: String(pr.id),
         userId: String(pr.user_id),
@@ -344,8 +473,10 @@ async function performHydration(userId: string): Promise<HydrationResult> {
         timerVibrateEnabled: Boolean(pr.timer_vibrate_enabled ?? true),
         browserNotificationsEnabled: Boolean(pr.browser_notifications_enabled ?? false),
         keepScreenAwake: Boolean(pr.keep_screen_awake ?? false),
+        defaultStepTarget,
       };
       usePreferencesStore.getState().setPreferences(parsedPrefs);
+      useActivityStore.setState((state) => ({ ...state, defaultStepTarget }));
     }
 
     // --- 2. HYDRATE BODY STORE ---
@@ -547,6 +678,251 @@ async function performHydration(userId: string): Promise<HydrationResult> {
         achievedAt: String(pr.achieved_at),
       }));
       useHistoryStore.setState((state) => ({ ...state, personalRecords: parsedPRs }));
+    }
+
+    // --- 7. HYDRATE NUTRITION STORE ---
+    const existingFavSet = new Set(useNutritionStore.getState().favoriteFoodIds);
+    if (foodsRes.data) {
+      const dbFoods: FoodItem[] = (foodsRes.data as Record<string, unknown>[]).map((f) => {
+        const id = String(f.id);
+        const isFav = existingFavSet.has(id) || Boolean(f.is_favorite);
+        return {
+          id,
+          userId: f.user_id ? String(f.user_id) : null,
+          name: String(f.name),
+          brand: (f.brand as string) || null,
+          category: (f.category as FoodCategory) || "Indian Food",
+          aliases: (f.aliases as string[]) || [],
+          servingSize: Number(f.serving_size) || 1,
+          servingUnit: (f.serving_unit as ServingUnit) || "serving",
+          gramsPerServing:
+            f.grams_per_serving !== null && f.grams_per_serving !== undefined
+              ? Number(f.grams_per_serving)
+              : null,
+          unitWeightsGrams: (f.unit_weights_grams as Record<string, number>) || {},
+          unitVolumesMl: (f.unit_volumes_ml as Record<string, number>) || {},
+          calories: Number(f.calories) || 0,
+          protein: Number(f.protein) || 0,
+          carbohydrates: Number(f.carbohydrates) || 0,
+          fat: Number(f.fat) || 0,
+          fibre: Number(f.fibre) || 0,
+          sugar:
+            f.sugar !== null && f.sugar !== undefined ? Number(f.sugar) : null,
+          saturatedFat:
+            f.saturated_fat !== null && f.saturated_fat !== undefined
+              ? Number(f.saturated_fat)
+              : null,
+          sodium:
+            f.sodium !== null && f.sodium !== undefined ? Number(f.sodium) : null,
+          source: String(f.source || "USDA / ICMR-NIN"),
+          isVerified: Boolean(f.is_verified),
+          isFavorite: isFav,
+          createdAt: f.created_at ? String(f.created_at) : undefined,
+          updatedAt: f.updated_at ? String(f.updated_at) : undefined,
+        };
+      });
+
+      const mergedById = new Map<string, FoodItem>();
+      for (const defFood of DEFAULT_VERIFIED_FOODS) {
+        mergedById.set(defFood.id, {
+          ...defFood,
+          isFavorite: existingFavSet.has(defFood.id),
+        });
+      }
+      for (const dbFood of dbFoods) {
+        mergedById.set(dbFood.id, dbFood);
+      }
+      useNutritionStore.setState((state) => ({
+        ...state,
+        foods: Array.from(mergedById.values()),
+      }));
+    }
+
+    if (mealLogsRes.data) {
+      const parsedMeals: MealLog[] = (mealLogsRes.data as Record<string, unknown>[])
+        .map((m) => {
+          const rawItems = (m.meal_log_items as Record<string, unknown>[]) || [];
+          const items: MealLogItem[] = rawItems
+            .sort(
+              (a, b) =>
+                new Date(String(a.logged_at || a.created_at || 0)).getTime() -
+                new Date(String(b.logged_at || b.created_at || 0)).getTime()
+            )
+            .map((it) => ({
+              id: String(it.id),
+              mealLogId: String(m.id),
+              userId: String(it.user_id || userId),
+              foodItemId: it.food_item_id ? String(it.food_item_id) : null,
+              foodNameSnapshot: String(it.food_name_snapshot),
+              brandSnapshot: (it.brand_snapshot as string) || null,
+              quantity: Number(it.quantity) || 0,
+              servingUnit: (it.serving_unit as ServingUnit) || "serving",
+              caloriesSnapshot: Number(it.calories_snapshot) || 0,
+              proteinSnapshot: Number(it.protein_snapshot) || 0,
+              carbohydratesSnapshot: Number(it.carbohydrates_snapshot) || 0,
+              fatSnapshot: Number(it.fat_snapshot) || 0,
+              fibreSnapshot: Number(it.fibre_snapshot) || 0,
+              sugarSnapshot:
+                it.sugar_snapshot !== null && it.sugar_snapshot !== undefined
+                  ? Number(it.sugar_snapshot)
+                  : null,
+              saturatedFatSnapshot:
+                it.saturated_fat_snapshot !== null &&
+                it.saturated_fat_snapshot !== undefined
+                  ? Number(it.saturated_fat_snapshot)
+                  : null,
+              sodiumSnapshot:
+                it.sodium_snapshot !== null && it.sodium_snapshot !== undefined
+                  ? Number(it.sodium_snapshot)
+                  : null,
+              loggedAt: String(it.logged_at || m.created_at),
+            }));
+
+          return {
+            id: String(m.id),
+            userId: String(m.user_id || userId),
+            logDate: String(m.log_date),
+            mealType: (m.meal_type as MealType) || "breakfast",
+            notes: (m.notes as string) || null,
+            items,
+            createdAt: m.created_at ? String(m.created_at) : undefined,
+            updatedAt: m.updated_at ? String(m.updated_at) : undefined,
+          };
+        })
+        .filter((m) => m.items.length > 0);
+
+      useNutritionStore.setState((state) => ({ ...state, mealLogs: parsedMeals }));
+    }
+
+    if (nutritionTargetsRes.data) {
+      const nt = nutritionTargetsRes.data as Record<string, unknown>;
+      const parsedTargets: NutritionTargets = {
+        id: String(nt.id),
+        userId: String(nt.user_id || userId),
+        dailyCalories: Number(nt.daily_calories) || 2200,
+        proteinTarget: Number(nt.protein_target) || 140,
+        carbsTarget: Number(nt.carbs_target) || 250,
+        fatTarget: Number(nt.fat_target) || 70,
+        fibreTarget: Number(nt.fibre_target) || 30,
+        goalType: (nt.goal_type as NutritionGoalType) || "maintenance",
+        activityLevel: (nt.activity_level as ActivityLevel) || "moderate",
+        isEstimated: Boolean(nt.is_estimated),
+        updatedAt: nt.updated_at ? String(nt.updated_at) : undefined,
+      };
+      useNutritionStore.setState((state) => ({ ...state, targets: parsedTargets }));
+    }
+
+    if (savedMealsRes.data) {
+      const parsedSaved: SavedMeal[] = (savedMealsRes.data as Record<string, unknown>[]).map(
+        (sm) => {
+          const rawItems = (sm.saved_meal_items as Record<string, unknown>[]) || [];
+          const items: SavedMealItem[] = rawItems.map((it) => ({
+            id: String(it.id),
+            savedMealId: String(sm.id),
+            userId: String(it.user_id || userId),
+            foodItemId: it.food_item_id ? String(it.food_item_id) : null,
+            foodNameSnapshot: String(it.food_name_snapshot),
+            brandSnapshot: (it.brand_snapshot as string) || null,
+            quantity: Number(it.quantity) || 0,
+            servingUnit: (it.serving_unit as ServingUnit) || "serving",
+            caloriesSnapshot: Number(it.calories_snapshot) || 0,
+            proteinSnapshot: Number(it.protein_snapshot) || 0,
+            carbohydratesSnapshot: Number(it.carbohydrates_snapshot) || 0,
+            fatSnapshot: Number(it.fat_snapshot) || 0,
+            fibreSnapshot: Number(it.fibre_snapshot) || 0,
+            sugarSnapshot:
+              it.sugar_snapshot !== null && it.sugar_snapshot !== undefined
+                ? Number(it.sugar_snapshot)
+                : null,
+            saturatedFatSnapshot:
+              it.saturated_fat_snapshot !== null &&
+              it.saturated_fat_snapshot !== undefined
+                ? Number(it.saturated_fat_snapshot)
+                : null,
+            sodiumSnapshot:
+              it.sodium_snapshot !== null && it.sodium_snapshot !== undefined
+                ? Number(it.sodium_snapshot)
+                : null,
+          }));
+          return {
+            id: String(sm.id),
+            userId: String(sm.user_id || userId),
+            name: String(sm.name),
+            description: (sm.description as string) || null,
+            defaultMealType: (sm.default_meal_type as MealType) || "breakfast",
+            items,
+            createdAt: sm.created_at ? String(sm.created_at) : undefined,
+            updatedAt: sm.updated_at ? String(sm.updated_at) : undefined,
+          };
+        }
+      );
+      useNutritionStore.setState((state) => ({ ...state, savedMeals: parsedSaved }));
+    }
+
+    // --- 8. HYDRATE WATER STORE ---
+    if (waterLogsRes.data) {
+      const parsedWater: WaterLogItem[] = (waterLogsRes.data as Record<string, unknown>[]).map(
+        (w) => ({
+          id: String(w.id),
+          userId: String(w.user_id || userId),
+          logDate: String(w.log_date),
+          amountMl: Number(w.amount_ml) || 0,
+          loggedAt: String(w.logged_at || w.created_at),
+          notes: (w.notes as string) || null,
+        })
+      );
+      useWaterStore.setState((state) => ({ ...state, waterLogs: parsedWater }));
+    }
+    if (waterTargetsRes.data) {
+      const wt = waterTargetsRes.data as Record<string, unknown>;
+      useWaterStore.setState((state) => ({
+        ...state,
+        dailyTargetMl: Number(wt.daily_target_ml) || 3000,
+      }));
+    }
+
+    // --- 9. HYDRATE STEPS & ACTIVITY STORE ---
+    if (stepLogsRes.data) {
+      const parsedSteps: DailyStepLog[] = (stepLogsRes.data as Record<string, unknown>[]).map(
+        (s) => ({
+          id: String(s.id),
+          userId: String(s.user_id || userId),
+          logDate: String(s.log_date),
+          totalSteps: Number(s.total_steps) || 0,
+          stepTarget: Number(s.step_target) || 10000,
+          source: (s.source as StepSource) || "manual",
+          updatedAt: s.updated_at ? String(s.updated_at) : undefined,
+        })
+      );
+      useActivityStore.setState((state) => ({ ...state, stepLogs: parsedSteps }));
+    }
+    if (activityLogsRes.data) {
+      const parsedActs: ActivityLogItem[] = (
+        activityLogsRes.data as Record<string, unknown>[]
+      ).map((a) => ({
+        id: String(a.id),
+        userId: String(a.user_id || userId),
+        activityType: (a.activity_type as ActivityType) || "walking",
+        activityDate: String(a.activity_date),
+        startTime: (a.start_time as string) || null,
+        durationMinutes: Number(a.duration_minutes) || 0,
+        distanceKm:
+          a.distance_km !== null && a.distance_km !== undefined
+            ? Number(a.distance_km)
+            : null,
+        steps: a.steps !== null && a.steps !== undefined ? Number(a.steps) : null,
+        includesInDailySteps: a.includes_in_daily_steps !== false,
+        estimatedCaloriesBurned: Number(a.estimated_calories_burned) || 0,
+        bodyWeightUsedKg:
+          a.body_weight_used_kg !== null && a.body_weight_used_kg !== undefined
+            ? Number(a.body_weight_used_kg)
+            : null,
+        calorieEstimateSource: String(a.calorie_estimate_source || "MET"),
+        notes: (a.notes as string) || null,
+        createdAt: a.created_at ? String(a.created_at) : undefined,
+        updatedAt: a.updated_at ? String(a.updated_at) : undefined,
+      }));
+      useActivityStore.setState((state) => ({ ...state, activityLogs: parsedActs }));
     }
 
     lastHydratedAtByUser.set(userId, Date.now());

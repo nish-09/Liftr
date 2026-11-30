@@ -4,9 +4,13 @@ import { useHistoryStore } from "@/stores/useHistoryStore";
 import { usePlanStore } from "@/stores/usePlanStore";
 import { useWorkoutStore } from "@/stores/useWorkoutStore";
 import { usePreferencesStore, DEFAULT_USER_PREFERENCES } from "@/stores/usePreferencesStore";
+import { useNutritionStore, DEFAULT_NUTRITION_TARGETS } from "@/stores/useNutritionStore";
+import { useWaterStore, DEFAULT_WATER_TARGET_ML } from "@/stores/useWaterStore";
+import { useActivityStore, DEFAULT_STEP_TARGET } from "@/stores/useActivityStore";
 import { clearAllOfflineData } from "@/lib/offline/db";
 import { clearHydrationCache } from "@/lib/sync/hydration";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
+import { DEFAULT_VERIFIED_FOODS } from "@/lib/constants/defaultFoods";
 
 const OWNER_UID_KEY = "liftr_session_owner_uid";
 
@@ -17,6 +21,9 @@ const PERSISTED_STORE_KEYS = [
   "liftr-plans-storage",
   "liftr-workout-storage",
   "liftr-preferences-storage",
+  "liftr-nutrition-storage",
+  "liftr-water-storage",
+  "liftr-activity-storage",
 ];
 
 /**
@@ -82,6 +89,24 @@ export function clearAllUserBrowserData(options?: { clearIndexedDB?: boolean }):
     });
     usePreferencesStore.setState({
       preferences: DEFAULT_USER_PREFERENCES,
+    });
+    useNutritionStore.setState({
+      foods: DEFAULT_VERIFIED_FOODS,
+      mealLogs: [],
+      savedMeals: [],
+      targets: DEFAULT_NUTRITION_TARGETS,
+      favoriteFoodIds: [],
+      recentFoodIds: [],
+      nutritionSyncStatus: "synced",
+    });
+    useWaterStore.setState({
+      waterLogs: [],
+      dailyTargetMl: DEFAULT_WATER_TARGET_ML,
+    });
+    useActivityStore.setState({
+      stepLogs: [],
+      activityLogs: [],
+      defaultStepTarget: DEFAULT_STEP_TARGET,
     });
   } catch {
     // Ignore store reset errors

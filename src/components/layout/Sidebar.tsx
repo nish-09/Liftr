@@ -25,11 +25,11 @@ const NAV_ITEMS = [
   { name: "Workouts", href: "/workouts", icon: Play, badge: "Live" },
   { name: "Plans", href: "/plans", icon: CalendarDays },
   { name: "Exercises", href: "/exercises", icon: Dumbbell },
+  { name: "Nutrition", href: "/nutrition", icon: UtensilsCrossed },
   { name: "Strength Analytics", href: "/progress", icon: TrendingUp },
   { name: "Body Metrics", href: "/body-metrics", icon: Activity },
   { name: "Weight Tracker", href: "/weight-tracker", icon: Scale },
   { name: "History", href: "/history", icon: History },
-  { name: "Nutrition", href: "/nutrition", icon: UtensilsCrossed, comingSoon: true },
   { name: "Settings", href: "/settings", icon: Settings },
 ];
 
@@ -117,10 +117,6 @@ export default function Sidebar({ isMobileOpen = false, onCloseMobile }: Sidebar
 
               {isPending ? (
                 <Loader2 className="w-3.5 h-3.5 text-[#142746] animate-spin shrink-0" />
-              ) : item.comingSoon ? (
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-white/80 text-[#142746] shrink-0">
-                  Soon
-                </span>
               ) : null}
             </Link>
           );

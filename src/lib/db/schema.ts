@@ -9,6 +9,7 @@ import {
   pgEnum,
   jsonb,
   date,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
 
@@ -108,6 +109,7 @@ export const userPreferences = pgTable("user_preferences", {
   timerVibrateEnabled: boolean("timer_vibrate_enabled").default(true).notNull(),
   browserNotificationsEnabled: boolean("browser_notifications_enabled").default(false).notNull(),
   keepScreenAwake: boolean("keep_screen_awake").default(false).notNull(),
+  defaultStepTarget: integer("default_step_target").default(10000).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
@@ -398,5 +400,205 @@ export const setLogsRelations = relations(setLogs, ({ one }) => ({
   exercise: one(exercises, {
     fields: [setLogs.exerciseId],
     references: [exercises.id],
+  }),
+}));
+
+// ============================================================
+// NUTRITION, HYDRATION & DAILY ACTIVITY TRACKER TABLES
+// ============================================================
+
+// 16. Food Items (Verified Global + User Custom Foods)
+export const foodItems = pgTable("food_items", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  brand: text("brand"),
+  category: text("category").notNull(),
+  aliases: jsonb("aliases").$type<string[]>().default([]).notNull(),
+  servingSize: numeric("serving_size", { precision: 8, scale: 2 }).notNull(),
+  servingUnit: text("serving_unit").notNull(),
+  gramsPerServing: numeric("grams_per_serving", { precision: 8, scale: 2 }),
+  unitWeightsGrams: jsonb("unit_weights_grams").$type<Record<string, number>>().default({}).notNull(),
+  unitVolumesMl: jsonb("unit_volumes_ml").$type<Record<string, number>>().default({}).notNull(),
+  calories: numeric("calories", { precision: 8, scale: 2 }).notNull(),
+  protein: numeric("protein", { precision: 7, scale: 2 }).notNull(),
+  carbohydrates: numeric("carbohydrates", { precision: 7, scale: 2 }).notNull(),
+  fat: numeric("fat", { precision: 7, scale: 2 }).notNull(),
+  fibre: numeric("fibre", { precision: 7, scale: 2 }).default("0").notNull(),
+  sugar: numeric("sugar", { precision: 7, scale: 2 }),
+  saturatedFat: numeric("saturated_fat", { precision: 7, scale: 2 }),
+  sodium: numeric("sodium", { precision: 8, scale: 2 }),
+  source: text("source").default("User Custom").notNull(),
+  isVerified: boolean("is_verified").default(false).notNull(),
+  isFavorite: boolean("is_favorite").default(false).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 17. Meal Logs
+export const mealLogs = pgTable("meal_logs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+  logDate: date("log_date").notNull(),
+  mealType: text("meal_type").notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 18. Meal Log Items (Snapshots preserve history if source food edits/deletes)
+export const mealLogItems = pgTable("meal_log_items", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  mealLogId: uuid("meal_log_id").references(() => mealLogs.id, { onDelete: "cascade" }).notNull(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+  foodItemId: uuid("food_item_id").references(() => foodItems.id, { onDelete: "set null" }),
+  foodNameSnapshot: text("food_name_snapshot").notNull(),
+  brandSnapshot: text("brand_snapshot"),
+  quantity: numeric("quantity", { precision: 8, scale: 2 }).notNull(),
+  servingUnit: text("serving_unit").notNull(),
+  caloriesSnapshot: numeric("calories_snapshot", { precision: 8, scale: 2 }).notNull(),
+  proteinSnapshot: numeric("protein_snapshot", { precision: 7, scale: 2 }).notNull(),
+  carbohydratesSnapshot: numeric("carbohydrates_snapshot", { precision: 7, scale: 2 }).notNull(),
+  fatSnapshot: numeric("fat_snapshot", { precision: 7, scale: 2 }).notNull(),
+  fibreSnapshot: numeric("fibre_snapshot", { precision: 7, scale: 2 }).default("0").notNull(),
+  sugarSnapshot: numeric("sugar_snapshot", { precision: 7, scale: 2 }),
+  saturatedFatSnapshot: numeric("saturated_fat_snapshot", { precision: 7, scale: 2 }),
+  sodiumSnapshot: numeric("sodium_snapshot", { precision: 8, scale: 2 }),
+  loggedAt: timestamp("logged_at", { withTimezone: true }).defaultNow().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 19. Nutrition Targets
+export const nutritionTargets = pgTable("nutrition_targets", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull().unique(),
+  dailyCalories: numeric("daily_calories", { precision: 7, scale: 2 }).default("2200").notNull(),
+  proteinTarget: numeric("protein_target", { precision: 6, scale: 2 }).default("140").notNull(),
+  carbsTarget: numeric("carbs_target", { precision: 6, scale: 2 }).default("250").notNull(),
+  fatTarget: numeric("fat_target", { precision: 6, scale: 2 }).default("70").notNull(),
+  fibreTarget: numeric("fibre_target", { precision: 6, scale: 2 }).default("30").notNull(),
+  goalType: text("goal_type").default("maintenance").notNull(),
+  activityLevel: text("activity_level").default("moderate").notNull(),
+  isEstimated: boolean("is_estimated").default(false).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 20. Water Logs
+export const waterLogs = pgTable("water_logs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+  logDate: date("log_date").notNull(),
+  amountMl: integer("amount_ml").notNull(),
+  loggedAt: timestamp("logged_at", { withTimezone: true }).defaultNow().notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 21. Water Targets
+export const waterTargets = pgTable("water_targets", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull().unique(),
+  dailyTargetMl: integer("daily_target_ml").default(3000).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 22. Daily Step Logs (1 authoritative row per user per date)
+export const dailyStepLogs = pgTable(
+  "daily_step_logs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+    logDate: date("log_date").notNull(),
+    totalSteps: integer("total_steps").default(0).notNull(),
+    stepTarget: integer("step_target").default(10000).notNull(),
+    source: text("source").default("manual").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => ({
+    userDateUniqueIdx: uniqueIndex("idx_daily_step_logs_user_date").on(table.userId, table.logDate),
+  })
+);
+
+// 23. Activity Logs
+export const activityLogs = pgTable("activity_logs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+  activityType: text("activity_type").notNull(),
+  activityDate: date("activity_date").notNull(),
+  startTime: text("start_time"),
+  durationMinutes: numeric("duration_minutes", { precision: 7, scale: 2 }).notNull(),
+  distanceKm: numeric("distance_km", { precision: 7, scale: 3 }),
+  steps: integer("steps"),
+  includesInDailySteps: boolean("includes_in_daily_steps").default(true).notNull(),
+  estimatedCaloriesBurned: numeric("estimated_calories_burned", { precision: 8, scale: 2 }).notNull(),
+  bodyWeightUsedKg: numeric("body_weight_used_kg", { precision: 6, scale: 2 }),
+  calorieEstimateSource: text("calorie_estimate_source").default("MET").notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 24. Saved Meals
+export const savedMeals = pgTable("saved_meals", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+  name: text("name").notNull(),
+  description: text("description"),
+  defaultMealType: text("default_meal_type").default("breakfast").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 25. Saved Meal Items
+export const savedMealItems = pgTable("saved_meal_items", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  savedMealId: uuid("saved_meal_id").references(() => savedMeals.id, { onDelete: "cascade" }).notNull(),
+  userId: uuid("user_id").references(() => profiles.id, { onDelete: "cascade" }).notNull(),
+  foodItemId: uuid("food_item_id").references(() => foodItems.id, { onDelete: "set null" }),
+  foodNameSnapshot: text("food_name_snapshot").notNull(),
+  brandSnapshot: text("brand_snapshot"),
+  quantity: numeric("quantity", { precision: 8, scale: 2 }).notNull(),
+  servingUnit: text("serving_unit").notNull(),
+  caloriesSnapshot: numeric("calories_snapshot", { precision: 8, scale: 2 }).notNull(),
+  proteinSnapshot: numeric("protein_snapshot", { precision: 7, scale: 2 }).notNull(),
+  carbohydratesSnapshot: numeric("carbohydrates_snapshot", { precision: 7, scale: 2 }).notNull(),
+  fatSnapshot: numeric("fat_snapshot", { precision: 7, scale: 2 }).notNull(),
+  fibreSnapshot: numeric("fibre_snapshot", { precision: 7, scale: 2 }).default("0").notNull(),
+  sugarSnapshot: numeric("sugar_snapshot", { precision: 7, scale: 2 }),
+  saturatedFatSnapshot: numeric("saturated_fat_snapshot", { precision: 7, scale: 2 }),
+  sodiumSnapshot: numeric("sodium_snapshot", { precision: 8, scale: 2 }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const mealLogsRelations = relations(mealLogs, ({ one, many }) => ({
+  user: one(profiles, {
+    fields: [mealLogs.userId],
+    references: [profiles.id],
+  }),
+  items: many(mealLogItems),
+}));
+
+export const mealLogItemsRelations = relations(mealLogItems, ({ one }) => ({
+  mealLog: one(mealLogs, {
+    fields: [mealLogItems.mealLogId],
+    references: [mealLogs.id],
+  }),
+}));
+
+export const savedMealsRelations = relations(savedMeals, ({ one, many }) => ({
+  user: one(profiles, {
+    fields: [savedMeals.userId],
+    references: [profiles.id],
+  }),
+  items: many(savedMealItems),
+}));
+
+export const savedMealItemsRelations = relations(savedMealItems, ({ one }) => ({
+  savedMeal: one(savedMeals, {
+    fields: [savedMealItems.savedMealId],
+    references: [savedMeals.id],
   }),
 }));

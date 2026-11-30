@@ -4,6 +4,7 @@ import {
   queueSyncOperation,
   removeSyncOperation,
 } from "@/lib/offline/db";
+import { flushNutritionOfflineOperation } from "@/lib/sync/nutritionSync";
 import {
   WorkoutPlanItem,
   WorkoutSessionItem,
@@ -424,6 +425,7 @@ export async function syncPreferencesToSupabase(prefs: Partial<UserPreferences>)
       timer_vibrate_enabled: prefs.timerVibrateEnabled ?? true,
       browser_notifications_enabled: prefs.browserNotificationsEnabled ?? false,
       keep_screen_awake: prefs.keepScreenAwake ?? false,
+      default_step_target: prefs.defaultStepTarget ?? 10000,
       updated_at: new Date().toISOString(),
     },
     { onConflict: "user_id" }
@@ -540,6 +542,8 @@ export async function flushOfflineSyncQueue(expectedUserId: string): Promise<num
         ok = await syncWeightLogToSupabase(op.payload as WeightLogItem);
       } else if (op.entityType === "measurement") {
         ok = await syncMeasurementToSupabase(op.payload as BodyMeasurementItem);
+      } else {
+        ok = await flushNutritionOfflineOperation(op);
       }
 
       if (ok) {

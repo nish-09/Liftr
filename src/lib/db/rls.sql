@@ -269,3 +269,120 @@ CREATE INDEX IF NOT EXISTS idx_set_logs_session ON set_logs(session_id);
 CREATE INDEX IF NOT EXISTS idx_weight_logs_user ON weight_logs(user_id, recorded_at DESC);
 CREATE INDEX IF NOT EXISTS idx_body_measurements_user ON body_measurements(user_id, recorded_at DESC);
 CREATE INDEX IF NOT EXISTS idx_personal_records_user ON personal_records(user_id, exercise_id);
+
+-- ============================================================
+-- NUTRITION, HYDRATION & ACTIVITY TABLES RLS
+-- ============================================================
+
+ALTER TABLE food_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meal_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meal_log_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE nutrition_targets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE water_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE water_targets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE daily_step_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE activity_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE saved_meals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE saved_meal_items ENABLE ROW LEVEL SECURITY;
+
+GRANT SELECT ON TABLE food_items TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+
+-- 16. Food Items: verified global foods readable by authenticated users (immutable), custom foods strict user ownership
+DROP POLICY IF EXISTS "Read verified and user foods" ON food_items;
+CREATE POLICY "Read verified and user foods" ON food_items
+  FOR SELECT USING ((is_verified = true AND user_id IS NULL) OR auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Manage custom foods" ON food_items;
+CREATE POLICY "Manage custom foods" ON food_items
+  FOR ALL
+  USING (is_verified = false AND auth.uid() = user_id)
+  WITH CHECK (is_verified = false AND auth.uid() = user_id);
+
+-- 17. Meal Logs Policies
+DROP POLICY IF EXISTS "Manage own meal logs" ON meal_logs;
+CREATE POLICY "Manage own meal logs" ON meal_logs
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 18. Meal Log Items Policies (user ownership + parent meal_log ownership)
+DROP POLICY IF EXISTS "Manage own meal log items" ON meal_log_items;
+CREATE POLICY "Manage own meal log items" ON meal_log_items
+  FOR ALL
+  USING (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1 FROM meal_logs
+      WHERE meal_logs.id = meal_log_items.meal_log_id
+        AND meal_logs.user_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1 FROM meal_logs
+      WHERE meal_logs.id = meal_log_items.meal_log_id
+        AND meal_logs.user_id = auth.uid()
+    )
+  );
+
+-- 19. Nutrition Targets Policies
+DROP POLICY IF EXISTS "Manage own nutrition targets" ON nutrition_targets;
+CREATE POLICY "Manage own nutrition targets" ON nutrition_targets
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 20. Water Logs Policies
+DROP POLICY IF EXISTS "Manage own water logs" ON water_logs;
+CREATE POLICY "Manage own water logs" ON water_logs
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 21. Water Targets Policies
+DROP POLICY IF EXISTS "Manage own water targets" ON water_targets;
+CREATE POLICY "Manage own water targets" ON water_targets
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 22. Daily Step Logs Policies
+DROP POLICY IF EXISTS "Manage own daily step logs" ON daily_step_logs;
+CREATE POLICY "Manage own daily step logs" ON daily_step_logs
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 23. Activity Logs Policies
+DROP POLICY IF EXISTS "Manage own activity logs" ON activity_logs;
+CREATE POLICY "Manage own activity logs" ON activity_logs
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 24. Saved Meals Policies
+DROP POLICY IF EXISTS "Manage own saved meals" ON saved_meals;
+CREATE POLICY "Manage own saved meals" ON saved_meals
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 25. Saved Meal Items Policies (user ownership + parent saved_meal ownership)
+DROP POLICY IF EXISTS "Manage own saved meal items" ON saved_meal_items;
+CREATE POLICY "Manage own saved meal items" ON saved_meal_items
+  FOR ALL
+  USING (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1 FROM saved_meals
+      WHERE saved_meals.id = saved_meal_items.saved_meal_id
+        AND saved_meals.user_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1 FROM saved_meals
+      WHERE saved_meals.id = saved_meal_items.saved_meal_id
+        AND saved_meals.user_id = auth.uid()
+    )
+  );
+
+-- Nutrition, Hydration & Activity Indexes
+CREATE INDEX IF NOT EXISTS idx_food_items_category ON food_items(category);
+CREATE INDEX IF NOT EXISTS idx_food_items_user ON food_items(user_id);
+CREATE INDEX IF NOT EXISTS idx_meal_logs_user_date ON meal_logs(user_id, log_date DESC);
+CREATE INDEX IF NOT EXISTS idx_meal_log_items_meal ON meal_log_items(meal_log_id);
+CREATE INDEX IF NOT EXISTS idx_meal_log_items_user ON meal_log_items(user_id);
+CREATE INDEX IF NOT EXISTS idx_water_logs_user_date ON water_logs(user_id, log_date DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_logs_user_date ON activity_logs(user_id, activity_date DESC);
+CREATE INDEX IF NOT EXISTS idx_saved_meals_user ON saved_meals(user_id);
+CREATE INDEX IF NOT EXISTS idx_saved_meal_items_meal ON saved_meal_items(saved_meal_id);

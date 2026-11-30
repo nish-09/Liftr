@@ -24,7 +24,7 @@ const NavigationContext = createContext<NavigationContextValue>({
   prefetchRoute: () => {},
 });
 
-const CORE_PREFETCH_ROUTES = ["/overview", "/workouts", "/plans", "/exercises"];
+const CORE_PREFETCH_ROUTES = ["/overview", "/workouts", "/plans", "/exercises", "/nutrition"];
 
 export function NavigationProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();

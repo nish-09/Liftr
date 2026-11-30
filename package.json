@@ -14,6 +14,8 @@
     "supabase:status": "supabase status",
     "test:engine": "npx --yes tsx scripts/verify-engine.ts",
     "test:live:unit": "npx --yes tsx scripts/verify-live-workout.ts --unit-only",
+    "test:nutrition:unit": "npx --yes tsx scripts/verify-nutrition.ts --unit-only",
+    "test:nutrition:local": "npx --yes tsx scripts/verify-nutrition.ts",
     "test:auth:local": "npx --yes tsx scripts/test-auth-flows.ts",
     "test:e2e:local": "npx --yes tsx scripts/verify-persistence-e2e.ts",
     "test:live:local": "npx --yes tsx scripts/verify-live-workout.ts"

@@ -5,9 +5,15 @@ import Link from "next/link";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { usePlanStore } from "@/stores/usePlanStore";
 import { useBodyStore } from "@/stores/useBodyStore";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { useNutritionStore } from "@/stores/useNutritionStore";
+import { useWaterStore } from "@/stores/useWaterStore";
+import { useActivityStore } from "@/stores/useActivityStore";
 import { useDashboardUser } from "@/components/common/UserContext";
 import { OverviewSkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { calculateBMI } from "@/lib/calculations/strength";
+import { getLocalDateString } from "@/lib/nutrition/dates";
+import { estimateDailyStepMetrics, summarizeDailyEnergy } from "@/lib/nutrition/activity";
 import { formatDuration } from "@/lib/utils";
 import {
   NEO_TOOLTIP_STYLE,
@@ -26,6 +32,9 @@ import {
   Search,
   Target,
   Activity,
+  UtensilsCrossed,
+  Droplets,
+  Footprints,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -44,6 +53,10 @@ export default function OverviewPage() {
   const { sessions, personalRecords } = useHistoryStore();
   const { plans } = usePlanStore();
   const { userBodyProfile, weightLogs } = useBodyStore();
+  const timeZone = usePreferencesStore((s) => s.preferences.timeZone);
+  const { mealLogs, targets: nutritionTargets } = useNutritionStore();
+  const { waterLogs, dailyTargetMl } = useWaterStore();
+  const { stepLogs, activityLogs, defaultStepTarget } = useActivityStore();
 
   const [mounted, setMounted] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -178,8 +191,59 @@ export default function OverviewPage() {
         })()
       : 0;
 
+  const todayDateStr = useMemo(
+    () => getLocalDateString(new Date(), timeZone),
+    [timeZone]
+  );
+
+  const todayEnergy = useMemo(() => {
+    const todayMeals = mealLogs.filter((m) => m.logDate === todayDateStr);
+    const todayStepLog = stepLogs.find((s) => s.logDate === todayDateStr) || null;
+    const todayActivities = activityLogs.filter(
+      (a) => a.activityDate === todayDateStr
+    );
+    const todayWorkouts = sessions.filter(
+      (s) =>
+        s.status === "completed" &&
+        (s.completedAt || s.startedAt).slice(0, 10) === todayDateStr
+    );
+    const summary = summarizeDailyEnergy({
+      logDate: todayDateStr,
+      mealsForDate: todayMeals,
+      stepLogForDate: todayStepLog,
+      defaultStepTarget,
+      activitiesForDate: todayActivities,
+      completedWorkoutsForDate: todayWorkouts,
+      nutritionTarget: nutritionTargets,
+      bodyWeightKg: currentWeight,
+    });
+    const waterMl = waterLogs
+      .filter((w) => w.logDate === todayDateStr)
+      .reduce((sum, w) => sum + w.amountMl, 0);
+    const stepMetrics = estimateDailyStepMetrics(
+      summary.authoritativeDailySteps,
+      currentWeight
+    );
+    return { summary, waterMl, stepMetrics };
+  }, [
+    todayDateStr,
+    mealLogs,
+    stepLogs,
+    activityLogs,
+    sessions,
+    defaultStepTarget,
+    nutritionTargets,
+    currentWeight,
+    waterLogs,
+  ]);
+
   const hasCachedData =
-    sessions.length > 0 || plans.length > 0 || weightLogs.length > 0;
+    sessions.length > 0 ||
+    plans.length > 0 ||
+    weightLogs.length > 0 ||
+    mealLogs.length > 0 ||
+    waterLogs.length > 0 ||
+    stepLogs.length > 0;
 
   if (!mounted || (isHydrating && !isHydrated && !hasCachedData)) {
     return <OverviewSkeleton />;
@@ -487,6 +551,102 @@ export default function OverviewPage() {
               Metrics →
             </Link>
           </PastelCard>
+        </div>
+      </div>
+
+      {/* Daily Nutrition, Hydration & Activity Summary Cards */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-heading font-extrabold text-sm sm:text-base text-[#142746]">
+            Today&apos;s Nutrition, Hydration & Movement
+          </h2>
+          <Link
+            href="/nutrition"
+            className="text-xs font-bold text-[#142746] hover:underline"
+          >
+            Open Nutrition →
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-4">
+          <Link href="/nutrition?tab=overview" className="block">
+            <PastelCard tone="white" interactive className="p-4 h-full flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#142746]/80">Nutrition</span>
+                <UtensilsCrossed className="w-4 h-4 text-[#142746]" />
+              </div>
+              <div className="font-heading font-extrabold text-xl text-[#142746] stat-number">
+                {Math.round(todayEnergy.summary.caloriesConsumed).toLocaleString()}{" "}
+                <span className="text-xs font-bold text-[#8993A5]">
+                  / {Math.round(todayEnergy.summary.dailyCalorieTarget).toLocaleString()} kcal
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold text-[#142746]/75">
+                {todayEnergy.summary.remainingCalories >= 0
+                  ? `${Math.round(todayEnergy.summary.remainingCalories).toLocaleString()} kcal remaining`
+                  : `${Math.abs(Math.round(todayEnergy.summary.remainingCalories)).toLocaleString()} kcal over target`}
+              </span>
+            </PastelCard>
+          </Link>
+
+          <Link href="/nutrition?tab=water" className="block">
+            <PastelCard tone="green" interactive className="p-4 h-full flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#142746]/80">Hydration</span>
+                <Droplets className="w-4 h-4 text-[#142746]" />
+              </div>
+              <div className="font-heading font-extrabold text-xl text-[#142746] stat-number">
+                {todayEnergy.waterMl.toLocaleString()}{" "}
+                <span className="text-xs font-bold text-[#142746]/70">
+                  / {dailyTargetMl.toLocaleString()} ml
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-white border border-[#142746] overflow-hidden">
+                <div
+                  className="h-full bg-[#142746]"
+                  style={{
+                    width: `${Math.min(100, Math.round((todayEnergy.waterMl / Math.max(1, dailyTargetMl)) * 100))}%`,
+                  }}
+                />
+              </div>
+            </PastelCard>
+          </Link>
+
+          <Link href="/nutrition?tab=activity" className="block">
+            <PastelCard tone="yellow" interactive className="p-4 h-full flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#142746]/80">Daily Steps</span>
+                <Footprints className="w-4 h-4 text-[#142746]" />
+              </div>
+              <div className="font-heading font-extrabold text-xl text-[#142746] stat-number">
+                {todayEnergy.summary.authoritativeDailySteps.toLocaleString()}{" "}
+                <span className="text-xs font-bold text-[#142746]/70">
+                  / {todayEnergy.summary.stepTarget.toLocaleString()}
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold text-[#142746]/75">
+                Est. {todayEnergy.stepMetrics.estimatedDistanceKm} km
+              </span>
+            </PastelCard>
+          </Link>
+
+          <Link href="/nutrition?tab=activity" className="block">
+            <PastelCard tone="coral" interactive className="p-4 h-full flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#142746]/80">Calories Burned (Est.)</span>
+                <Flame className="w-4 h-4 text-[#142746]" />
+              </div>
+              <div className="font-heading font-extrabold text-xl text-[#142746] stat-number">
+                ~{todayEnergy.summary.estimatedActivityCalories.toLocaleString()} kcal
+              </div>
+              <span className="text-[11px] font-semibold text-[#142746]/80">
+                Walk/Run est. ·{" "}
+                {todayEnergy.summary.workoutDurationSeconds > 0
+                  ? `Workout ${formatDuration(todayEnergy.summary.workoutDurationSeconds)}`
+                  : "0 workouts today"}
+              </span>
+            </PastelCard>
+          </Link>
         </div>
       </div>
     </div>

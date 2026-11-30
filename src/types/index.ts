@@ -206,6 +206,7 @@ export interface UserPreferences {
   timerVibrateEnabled: boolean;
   browserNotificationsEnabled: boolean;
   keepScreenAwake?: boolean;
+  defaultStepTarget?: number;
 }
 
 export interface PersonalRecordItem {
@@ -219,3 +220,5 @@ export interface PersonalRecordItem {
   reps: number;
   achievedAt: string;
 }
+
+export * from "./nutrition";

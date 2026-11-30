@@ -1,6 +1,25 @@
 import { openDB, DBSchema, IDBPDatabase } from "idb";
 import { WorkoutSessionItem } from "@/types";
 
+export type SyncEntityType =
+  | "workout"
+  | "weight"
+  | "measurement"
+  | "food_item"
+  | "food_item_delete"
+  | "meal_log"
+  | "meal_log_delete"
+  | "meal_item_delete"
+  | "nutrition_target"
+  | "water_log"
+  | "water_log_delete"
+  | "water_target"
+  | "step_log"
+  | "activity_log"
+  | "activity_log_delete"
+  | "saved_meal"
+  | "saved_meal_delete";
+
 interface LiftrDB extends DBSchema {
   active_workout: {
     key: string;
@@ -12,7 +31,7 @@ interface LiftrDB extends DBSchema {
       id: string;
       userId: string;
       action: "create" | "update" | "delete";
-      entityType: "workout" | "weight" | "measurement";
+      entityType: SyncEntityType;
       payload: unknown;
       createdAt: string;
       idempotencyKey: string;
@@ -128,7 +147,7 @@ export async function clearActiveWorkoutOffline(userId?: string): Promise<void> 
 export async function queueSyncOperation(operation: {
   userId: string;
   action: "create" | "update" | "delete";
-  entityType: "workout" | "weight" | "measurement";
+  entityType: SyncEntityType;
   payload: unknown;
   idempotencyKey: string;
 }): Promise<void> {
