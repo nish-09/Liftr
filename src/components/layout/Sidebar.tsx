@@ -107,7 +107,7 @@ export default function Sidebar({ isMobileOpen = false, onCloseMobile }: Sidebar
   return (
     <>
       {/* Desktop Pastel Green Sidebar */}
-      <aside className="hidden lg:flex w-56 2xl:w-60 shrink-0 flex-col bg-[#BDF7B6] border-r-[1.5px] border-[#142746] p-3.5 2xl:p-4 select-none lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto">
+      <aside className="hidden lg:flex w-56 2xl:w-60 shrink-0 flex-col bg-[#BDF7B6] border-r-[1.5px] border-[#142746] p-3.5 2xl:p-4 select-none lg:sticky lg:top-0 lg:h-[100dvh] lg:overflow-y-auto">
         {navContent}
       </aside>
 

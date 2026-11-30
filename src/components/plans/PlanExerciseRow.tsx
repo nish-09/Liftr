@@ -1,5 +1,6 @@
 import { ArrowUp, ArrowDown, Trash2 } from "lucide-react";
-import { Exercise, PlanExerciseItem } from "@/types";
+import { Exercise, PlanExerciseItem, SetType } from "@/types";
+import { cn } from "@/lib/utils";
 
 interface PlanExerciseRowProps {
   planId: string;
@@ -29,18 +30,55 @@ export function PlanExerciseRow({
   onRemove,
   onUpdate,
 }: PlanExerciseRowProps) {
+  const setType: SetType = pe.setType || "normal";
+  const warmupSets = pe.warmupSets ?? 0;
+  const dropSets = pe.dropSets ?? 0;
+  const supersetGroup = pe.supersetGroup || "";
+
   return (
-    <div className="p-4 rounded-2xl bg-[#FAF9FD] border-[1.5px] border-[#142746] space-y-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
+    <div
+      className={cn(
+        "p-4 rounded-2xl bg-[#FAF9FD] border-[1.5px] border-[#142746] space-y-3",
+        supersetGroup && "border-l-[6px] border-l-[#142746]"
+      )}
+    >
+      <div className="flex items-start sm:items-center justify-between gap-3">
+        <div className="flex items-start sm:items-center gap-2.5 min-w-0">
           <span className="w-7 h-7 rounded-xl bg-[#E9FF91] text-[#142746] border-[1.5px] border-[#142746] text-xs flex items-center justify-center font-extrabold shrink-0">
             {index + 1}
           </span>
-          <div className="min-w-0">
-            <h4 className="font-heading font-extrabold text-sm text-[#142746] truncate">
-              {exerciseMeta?.name || "Exercise"}
-            </h4>
-            <span className="text-[11px] font-medium capitalize text-[#8993A5]">
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h4 className="font-heading font-extrabold text-sm text-[#142746] truncate">
+                {exerciseMeta?.name || "Exercise"}
+              </h4>
+              {supersetGroup && (
+                <span className="px-2 py-0.5 rounded-full bg-[#E9FF91] border border-[#142746] text-[10px] font-extrabold text-[#142746]">
+                  Superset {supersetGroup}
+                </span>
+              )}
+              {setType === "warmup" && (
+                <span className="px-2 py-0.5 rounded-full bg-[#EBCBF7] border border-[#142746] text-[10px] font-extrabold text-[#142746]">
+                  Warmup
+                </span>
+              )}
+              {setType !== "warmup" && warmupSets > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-[#EBCBF7] border border-[#142746] text-[10px] font-extrabold text-[#142746]">
+                  +{warmupSets} Warmup
+                </span>
+              )}
+              {(setType === "drop" || dropSets > 0) && (
+                <span className="px-2 py-0.5 rounded-full bg-[#F8C3B5] border border-[#142746] text-[10px] font-extrabold text-[#142746]">
+                  Drop Set{dropSets > 1 ? ` ×${dropSets}` : ""}
+                </span>
+              )}
+              {setType === "failure" && (
+                <span className="px-2 py-0.5 rounded-full bg-[#F2FA91] border border-[#142746] text-[10px] font-extrabold text-[#142746]">
+                  To Failure
+                </span>
+              )}
+            </div>
+            <span className="block text-[11px] font-medium capitalize text-[#8993A5]">
               {exerciseMeta?.primaryMuscleGroup?.replace("_", " ")}
               {exerciseMeta?.targetMusclePart ? ` (${exerciseMeta.targetMusclePart})` : ""} •{" "}
               {exerciseMeta?.equipment?.replace("_", " ")}
@@ -168,6 +206,116 @@ export function PlanExerciseRow({
               })
             }
             className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs focus:outline-none"
+          />
+        </div>
+      </div>
+
+      {/* Set Structure, Techniques & Superset Row */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-6 gap-2.5 pt-2 border-t border-[#142746]/10 text-xs">
+        <div>
+          <label className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
+            Set Style
+          </label>
+          <select
+            value={setType}
+            onChange={(e) => {
+              const nextType = e.target.value as SetType;
+              onUpdate(planId, dayId, pe.id, {
+                setType: nextType,
+                dropSets: nextType === "drop" ? Math.max(1, dropSets) : dropSets,
+                warmupSets: nextType === "warmup" ? 0 : warmupSets,
+              });
+            }}
+            className={cn(
+              "w-full px-2.5 py-1.5 rounded-xl border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs cursor-pointer focus:outline-none",
+              setType === "warmup"
+                ? "bg-[#EBCBF7]"
+                : setType === "drop"
+                ? "bg-[#F8C3B5]"
+                : setType === "failure"
+                ? "bg-[#F2FA91]"
+                : "bg-white"
+            )}
+          >
+            <option value="normal">Standard</option>
+            <option value="warmup">Warmup Set</option>
+            <option value="drop">Drop Set</option>
+            <option value="failure">To Failure</option>
+          </select>
+        </div>
+
+        <div>
+          <label className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
+            Warmup Sets
+          </label>
+          <input
+            type="number"
+            min={0}
+            max={5}
+            disabled={setType === "warmup"}
+            value={setType === "warmup" ? 0 : warmupSets}
+            onChange={(e) =>
+              onUpdate(planId, dayId, pe.id, {
+                warmupSets: Math.max(0, Math.min(5, Number(e.target.value) || 0)),
+              })
+            }
+            className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs disabled:opacity-40 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
+            Drop Sets
+          </label>
+          <input
+            type="number"
+            min={0}
+            max={5}
+            disabled={setType === "warmup"}
+            value={setType === "warmup" ? 0 : dropSets}
+            onChange={(e) =>
+              onUpdate(planId, dayId, pe.id, {
+                dropSets: Math.max(0, Math.min(5, Number(e.target.value) || 0)),
+              })
+            }
+            className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs disabled:opacity-40 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
+            Superset
+          </label>
+          <select
+            value={supersetGroup}
+            onChange={(e) =>
+              onUpdate(planId, dayId, pe.id, {
+                supersetGroup: e.target.value || null,
+              })
+            }
+            className={cn(
+              "w-full px-2.5 py-1.5 rounded-xl border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs cursor-pointer focus:outline-none",
+              supersetGroup ? "bg-[#E9FF91]" : "bg-white"
+            )}
+          >
+            <option value="">None</option>
+            <option value="A">Superset A</option>
+            <option value="B">Superset B</option>
+            <option value="C">Superset C</option>
+            <option value="D">Superset D</option>
+          </select>
+        </div>
+
+        <div className="col-span-2">
+          <label className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
+            Notes / Cues
+          </label>
+          <input
+            type="text"
+            value={pe.notes || ""}
+            onChange={(e) => onUpdate(planId, dayId, pe.id, { notes: e.target.value })}
+            placeholder="Tempo, drop % or superset cue..."
+            className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746]/60 focus:border-[#142746] text-[#142746] font-medium text-xs placeholder:text-[#8993A5] focus:outline-none"
           />
         </div>
       </div>

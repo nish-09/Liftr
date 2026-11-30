@@ -72,6 +72,7 @@ export interface SessionExerciseItem {
   orderInSession: number;
   targetReps?: number | null;
   restDuration?: number | null;
+  supersetGroup?: string | null;
   notes?: string | null;
   isCompleted: boolean;
   exercise?: Exercise;
@@ -107,6 +108,10 @@ export interface PlanExerciseItem {
   restDuration: number;
   progressionIncrement: number;
   progressionEnabled: boolean;
+  setType?: SetType;
+  warmupSets?: number;
+  dropSets?: number;
+  supersetGroup?: string | null;
   notes?: string | null;
   exercise?: Exercise;
 }

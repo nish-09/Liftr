@@ -221,6 +221,10 @@ export const usePlanStore = create<PlanStore>()(
                   restDuration: targets?.restDuration ?? 90,
                   progressionIncrement: targets?.progressionIncrement ?? 2.5,
                   progressionEnabled: targets?.progressionEnabled ?? true,
+                  setType: targets?.setType ?? "normal",
+                  warmupSets: targets?.warmupSets ?? 0,
+                  dropSets: targets?.dropSets ?? 0,
+                  supersetGroup: targets?.supersetGroup ?? null,
                   notes: targets?.notes || "",
                 };
                 return {

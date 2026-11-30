@@ -661,7 +661,7 @@ export default function ContextualPanel({
   return (
     <>
       {/* Desktop Persistent Contextual Right Panel */}
-      <aside className="hidden xl:flex w-72 2xl:w-80 shrink-0 flex-col bg-[#BDF7B6] border-l-[1.5px] border-[#142746] p-4 2xl:p-5 overflow-y-auto xl:sticky xl:top-0 xl:h-screen">
+      <aside className="hidden xl:flex w-72 2xl:w-80 shrink-0 flex-col bg-[#BDF7B6] border-l-[1.5px] border-[#142746] p-4 2xl:p-5 overflow-y-auto xl:sticky xl:top-0 xl:h-[100dvh]">
         {renderPanelBody()}
       </aside>
 

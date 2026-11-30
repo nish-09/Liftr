@@ -372,12 +372,22 @@ export default function WorkoutsPage() {
                       <h3 className="text-base sm:text-lg font-heading font-extrabold text-[#142746] truncate">
                         {exMeta?.name || "Exercise"}
                       </h3>
+                      {sessionEx.supersetGroup && (
+                        <PastelBadge tone="lime" className="text-[10px]">
+                          Superset {sessionEx.supersetGroup}
+                        </PastelBadge>
+                      )}
                       {isHighlighted && (
                         <PastelBadge tone="lime" className="text-[10px]">
                           Active
                         </PastelBadge>
                       )}
                     </div>
+                    {sessionEx.notes && (
+                      <p className="text-[11px] font-medium text-[#142746]/75 mt-0.5">
+                        Note: {sessionEx.notes}
+                      </p>
+                    )}
                     <div className="flex items-center gap-2 text-xs text-[#8993A5] mt-0.5 flex-wrap">
                       <span className="capitalize font-semibold text-[#142746]">
                         {exMeta?.primaryMuscleGroup?.replace("_", " ")}
@@ -465,12 +475,15 @@ export default function WorkoutsPage() {
                                   ? "bg-[#EBCBF7]"
                                   : setLog.setType === "drop"
                                   ? "bg-[#F8C3B5]"
+                                  : setLog.setType === "failure"
+                                  ? "bg-[#F2FA91]"
                                   : "bg-white"
                               )}
                             >
                               <option value="normal">{setLog.setNumber}</option>
                               <option value="warmup">W</option>
                               <option value="drop">D</option>
+                              <option value="failure">F</option>
                             </select>
                           </td>
 
@@ -655,11 +668,21 @@ export default function WorkoutsPage() {
                                 setType: e.target.value as SetType,
                               })
                             }
-                            className="min-h-[40px] text-xs font-bold rounded-lg px-2.5 py-1.5 border-[1.5px] border-[#142746] bg-white"
+                            className={cn(
+                              "min-h-[40px] text-xs font-bold rounded-lg px-2.5 py-1.5 border-[1.5px] border-[#142746]",
+                              setLog.setType === "warmup"
+                                ? "bg-[#EBCBF7]"
+                                : setLog.setType === "drop"
+                                ? "bg-[#F8C3B5]"
+                                : setLog.setType === "failure"
+                                ? "bg-[#F2FA91]"
+                                : "bg-white"
+                            )}
                           >
                             <option value="normal">Set {setLog.setNumber}</option>
                             <option value="warmup">Warmup</option>
                             <option value="drop">Drop</option>
+                            <option value="failure">Failure</option>
                           </select>
                           <div className="text-xs text-[#8993A5] font-medium flex flex-wrap items-center gap-x-2">
                             {prevPerformance && (
@@ -818,6 +841,13 @@ export default function WorkoutsPage() {
                   className="neo-btn px-3 py-2 rounded-xl bg-[#F8C3B5] text-[#142746] text-xs font-bold cursor-pointer"
                 >
                   + Drop Set
+                </button>
+                <button
+                  type="button"
+                  onClick={() => addSetToExercise(sessionEx.id, "failure")}
+                  className="neo-btn px-3 py-2 rounded-xl bg-[#F2FA91] text-[#142746] text-xs font-bold cursor-pointer"
+                >
+                  + Failure Set
                 </button>
               </div>
             </PastelCard>
