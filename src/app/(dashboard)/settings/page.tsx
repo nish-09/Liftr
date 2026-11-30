@@ -13,7 +13,15 @@ import {
   downloadWorkoutsCSV,
   parseCSV,
 } from "@/lib/export/dataHandler";
+import { parseAndValidateBackup, RestoreSummary } from "@/lib/export/backupRestore";
 import { csvWorkoutRowSchema } from "@/lib/validation/schemas";
+import {
+  syncWorkoutPlanToSupabase,
+  syncCompletedSessionToSupabase,
+  syncCustomExerciseToSupabase,
+  syncWeightLogToSupabase,
+  syncMeasurementToSupabase,
+} from "@/lib/sync/supabaseSync";
 import { PageHeader, PastelCard } from "@/components/ui/DesignSystem";
 import {
   Settings as SettingsIcon,
@@ -26,6 +34,8 @@ import {
   FileText,
   FileSpreadsheet,
   ShieldAlert,
+  AlertTriangle,
+  Loader2,
 } from "lucide-react";
 
 export default function SettingsPage() {
@@ -72,6 +82,13 @@ export default function SettingsPage() {
   } | null>(null);
   const [importStatus, setImportStatus] = useState<string | null>(null);
 
+  // ── JSON Backup Restore ────────────────────────────────────────────────────
+  const [jsonImportStatus, setJsonImportStatus] = useState<{
+    type: "idle" | "loading" | "success" | "error";
+    message: string;
+    summary?: RestoreSummary;
+  }>({ type: "idle", message: "" });
+
   async function handleSavePreferences(e: React.FormEvent) {
     e.preventDefault();
     let allowBrowserNotif = browserNotifications;
@@ -111,6 +128,166 @@ export default function SettingsPage() {
       weightLogs,
       measurements: bodyMeasurements,
     });
+  }
+
+  async function handleJSONBackupFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files || []);
+    // Reset input so the same file(s) can be re-selected later
+    e.target.value = "";
+
+    if (!files.length) return;
+
+    // Validate all files upfront
+    for (const file of files) {
+      if (!file.name.toLowerCase().endsWith(".json")) {
+        setJsonImportStatus({ type: "error", message: `"${file.name}" is not a .json file. Only Liftr JSON backups are supported.` });
+        return;
+      }
+      if (file.size > 20 * 1024 * 1024) {
+        setJsonImportStatus({ type: "error", message: `"${file.name}" exceeds the 20 MB limit.` });
+        return;
+      }
+    }
+
+    setJsonImportStatus({
+      type: "loading",
+      message: files.length > 1 ? `Processing ${files.length} backup files…` : "Reading and validating backup…",
+    });
+
+    // Accumulate totals across all files
+    let totalWorkoutsRestored = 0;
+    let totalWorkoutsSkipped = 0;
+    let totalPlansRestored = 0;
+    let totalPlansSkipped = 0;
+    let totalExercisesRestored = 0;
+    let totalExercisesSkipped = 0;
+    let totalWeightLogsRestored = 0;
+    let totalMeasurementsRestored = 0;
+    const allWarnings: string[] = [];
+
+    for (const file of files) {
+      const text = await file.text().catch(() => null);
+      if (!text) {
+        allWarnings.push(`Failed to read "${file.name}". File skipped.`);
+        continue;
+      }
+
+      let parsed: Awaited<ReturnType<typeof parseAndValidateBackup>>;
+      try {
+        parsed = parseAndValidateBackup(text, userId);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Invalid backup file.";
+        allWarnings.push(`"${file.name}": ${msg}`);
+        continue;
+      }
+
+      const { data, warnings } = parsed;
+      allWarnings.push(...warnings.map((w) => files.length > 1 ? `${file.name}: ${w}` : w));
+
+      // Re-read live Zustand state each iteration so previous imports are reflected
+      const currentSessions = useHistoryStore.getState().sessions;
+      const currentPlans = usePlanStore.getState().plans;
+      const currentExercises = useExerciseStore.getState().exercises;
+      const currentWeightLogs = useBodyStore.getState().weightLogs;
+      const currentMeasurements = useBodyStore.getState().bodyMeasurements;
+
+      const existingSessionIds = new Set(currentSessions.map((s) => s.id));
+      const existingPlanIds = new Set(currentPlans.map((p) => p.id));
+      const existingExerciseIds = new Set(currentExercises.map((ex) => ex.id));
+      const existingWeightLogIds = new Set(currentWeightLogs.map((w) => w.id));
+      const existingMeasurementIds = new Set(currentMeasurements.map((m) => m.id));
+
+      // ── Workout sessions ───────────────────────────────────────────────
+      for (const session of data.workouts) {
+        if (existingSessionIds.has(session.id)) { totalWorkoutsSkipped++; continue; }
+        addCompletedSession({ ...session, userId });
+        syncCompletedSessionToSupabase({ ...session, userId }).catch(() => {});
+        totalWorkoutsRestored++;
+      }
+
+      // ── Workout plans ──────────────────────────────────────────────────
+      for (const plan of data.plans) {
+        if (existingPlanIds.has(plan.id)) { totalPlansSkipped++; continue; }
+        usePlanStore.setState((state) => ({
+          plans: [{ ...plan, userId }, ...state.plans],
+        }));
+        syncWorkoutPlanToSupabase({ ...plan, userId }).catch(() => {});
+        totalPlansRestored++;
+      }
+
+      // ── Custom exercises ───────────────────────────────────────────────
+      for (const ex of data.customExercises) {
+        if (existingExerciseIds.has(ex.id)) { totalExercisesSkipped++; continue; }
+        useExerciseStore.setState((state) => ({
+          exercises: [...state.exercises, { ...ex, isSystem: false }],
+        }));
+        syncCustomExerciseToSupabase({ ...ex, isSystem: false }).catch(() => {});
+        totalExercisesRestored++;
+      }
+
+      // ── Weight logs ────────────────────────────────────────────────────
+      for (const log of data.weightLogs) {
+        if (existingWeightLogIds.has(log.id)) continue;
+        useBodyStore.setState((state) => ({
+          weightLogs: [{ ...log, userId }, ...state.weightLogs].sort(
+            (a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime()
+          ),
+        }));
+        syncWeightLogToSupabase({ ...log, userId }).catch(() => {});
+        totalWeightLogsRestored++;
+      }
+
+      // ── Body measurements ──────────────────────────────────────────────
+      for (const m of data.measurements) {
+        if (existingMeasurementIds.has(m.id)) continue;
+        useBodyStore.setState((state) => ({
+          bodyMeasurements: [{ ...m, userId }, ...state.bodyMeasurements].sort(
+            (a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime()
+          ),
+        }));
+        syncMeasurementToSupabase({ ...m, userId }).catch(() => {});
+        totalMeasurementsRestored++;
+      }
+    }
+
+    // Build skipped warnings
+    if (totalExercisesSkipped > 0) allWarnings.push(`${totalExercisesSkipped} custom exercise(s) already existed and were skipped.`);
+    if (totalWorkoutsSkipped > 0) allWarnings.push(`${totalWorkoutsSkipped} workout session(s) already existed and were skipped.`);
+    if (totalPlansSkipped > 0) allWarnings.push(`${totalPlansSkipped} plan(s) already existed and were skipped.`);
+
+    const summary: RestoreSummary = {
+      workoutsRestored: totalWorkoutsRestored,
+      workoutsSkipped: totalWorkoutsSkipped,
+      plansRestored: totalPlansRestored,
+      plansSkipped: totalPlansSkipped,
+      exercisesRestored: totalExercisesRestored,
+      exercisesSkipped: totalExercisesSkipped,
+      weightLogsRestored: totalWeightLogsRestored,
+      measurementsRestored: totalMeasurementsRestored,
+      warnings: allWarnings,
+    };
+
+    const restoredParts = [
+      totalWorkoutsRestored > 0 && `${totalWorkoutsRestored} workout session(s)`,
+      totalPlansRestored > 0 && `${totalPlansRestored} plan(s)`,
+      totalExercisesRestored > 0 && `${totalExercisesRestored} custom exercise(s)`,
+      totalWeightLogsRestored > 0 && `${totalWeightLogsRestored} weight log(s)`,
+      totalMeasurementsRestored > 0 && `${totalMeasurementsRestored} measurement(s)`,
+    ].filter(Boolean);
+
+    if (restoredParts.length === 0) {
+      setJsonImportStatus({
+        type: "error",
+        message: "Nothing was imported. All records already exist in this account, or the files contained no importable data.",
+        summary,
+      });
+    } else {
+      setJsonImportStatus({
+        type: "success",
+        message: `Successfully restored: ${restoredParts.join(", ")}.`,
+        summary,
+      });
+    }
   }
 
   function handleExportCSV() {
@@ -531,6 +708,73 @@ export default function SettingsPage() {
               <span>Export Sessions CSV</span>
             </button>
           </PastelCard>
+        </div>
+
+        {/* JSON Backup Restore */}
+        <div className="p-5 rounded-2xl bg-[#FAF9FD] border-[1.5px] border-[#142746] space-y-4">
+          <div>
+            <h3 className="text-sm font-heading font-extrabold text-[#142746] flex items-center gap-2">
+              <Upload className="w-4 h-4" />
+              <span>Restore From JSON Backup</span>
+            </h3>
+            <p className="text-xs text-[#8993A5] mt-0.5">
+              Upload one or more Liftr <code>.json</code> backup files to restore your workouts, plans, exercises, weight logs and measurements. Duplicate records are skipped automatically.
+            </p>
+          </div>
+
+          {jsonImportStatus.type === "error" && (
+            <div className="p-3 rounded-xl bg-red-50 border-[1.5px] border-red-400 text-red-700 text-xs font-semibold flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{jsonImportStatus.message}</span>
+            </div>
+          )}
+
+          {jsonImportStatus.type === "loading" && (
+            <div className="p-3 rounded-xl bg-blue-50 border-[1.5px] border-blue-300 text-blue-700 text-xs font-semibold flex items-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              <span>{jsonImportStatus.message}</span>
+            </div>
+          )}
+
+          {jsonImportStatus.type === "success" && (
+            <div className="space-y-2">
+              <div className="p-3 rounded-xl bg-[#BDF7B6] border-[1.5px] border-[#142746] text-[#142746] text-xs font-bold flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{jsonImportStatus.message}</span>
+              </div>
+              {jsonImportStatus.summary && jsonImportStatus.summary.warnings.length > 0 && (
+                <div className="p-3 rounded-xl bg-yellow-50 border-[1.5px] border-yellow-400 text-yellow-800 text-xs space-y-1">
+                  {jsonImportStatus.summary.warnings.map((w, i) => (
+                    <div key={i} className="flex items-start gap-1.5">
+                      <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {jsonImportStatus.summary && jsonImportStatus.summary.workoutsSkipped > 0 && (
+                <p className="text-xs text-[#8993A5]">
+                  {jsonImportStatus.summary.workoutsSkipped} workout session(s) already existed and were skipped.
+                </p>
+              )}
+            </div>
+          )}
+
+          <label className="block">
+            <span className="sr-only">Upload Liftr JSON backup</span>
+            <input
+              type="file"
+              accept=".json"
+              multiple
+              disabled={jsonImportStatus.type === "loading"}
+              onChange={handleJSONBackupFileUpload}
+              className="w-full max-w-full overflow-hidden text-xs font-semibold text-[#142746] file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-[1.5px] file:border-[#142746] file:text-xs file:font-bold file:bg-white file:text-[#142746] hover:file:bg-[#E9FF91] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            />
+          </label>
+
+          <p className="text-xs text-[#8993A5]">
+            💡 You can select both backup files at once (mobile + PC) — they will be merged together.
+          </p>
         </div>
 
         {/* CSV Import Wizard */}
