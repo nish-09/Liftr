@@ -8,7 +8,15 @@
     "start": "next start",
     "lint": "next lint",
     "db:generate": "drizzle-kit generate",
-    "db:push": "drizzle-kit push"
+    "db:push": "drizzle-kit push",
+    "supabase:start": "supabase start",
+    "supabase:stop": "supabase stop",
+    "supabase:status": "supabase status",
+    "test:engine": "tsx scripts/verify-engine.ts",
+    "test:live:unit": "tsx scripts/verify-live-workout.ts --unit-only",
+    "test:auth:local": "tsx scripts/test-auth-flows.ts",
+    "test:e2e:local": "tsx scripts/verify-persistence-e2e.ts",
+    "test:live:local": "tsx scripts/verify-live-workout.ts"
   },
   "dependencies": {
     "@supabase/ssr": "^0.5.2",

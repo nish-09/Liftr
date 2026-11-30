@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createClient } from "@supabase/supabase-js";
-import * as dotenv from "dotenv";
+import postgres from "postgres";
+import { loadAndAssertLocalTestEnv, assertSafeLocalTestEmail } from "./lib/testEnvGuard";
 import { computeSessionElapsedMs, computeRestRemainingMs, RestTimerState } from "../src/stores/useWorkoutStore";
 import { resolveExerciseConfig } from "../src/lib/config/exerciseConfig";
 import {
@@ -9,7 +10,7 @@ import {
 } from "../src/lib/progression/engine";
 import { Exercise, UserPreferences, WorkoutSessionItem } from "../src/types";
 
-dotenv.config({ path: ".env.local" });
+const UNIT_ONLY = process.argv.includes("--unit-only");
 
 async function runTests() {
   console.log("=== 1. TIMESTAMP-BASED WORKOUT & REST TIMER TESTS ===");
@@ -381,22 +382,42 @@ async function runTests() {
   );
   console.log("PASS: Descending rep progression, exclusions, & cross-plan matching tests passed!");
 
-  console.log("\n=== 4. LIVE WORKOUT SUPABASE PERSISTENCE & TWO-ACCOUNT ISOLATION TESTS ===");
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
-  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false } });
+  if (UNIT_ONLY) {
+    console.log("\n=== LIVE WORKOUT UNIT TESTS PASSED (--unit-only; DB tests skipped) ===");
+    return;
+  }
+
+  console.log("\n=== 4. LOCAL SUPABASE LIVE WORKOUT PERSISTENCE & TWO-ACCOUNT ISOLATION TESTS ===");
+  const { supabaseUrl, anonKey, serviceRoleKey, databaseUrl } = loadAndAssertLocalTestEnv();
+  const sql = postgres(databaseUrl, { prepare: false });
+  const admin = createClient(supabaseUrl, serviceRoleKey, { auth: { persistSession: false } });
   const clientA = createClient(supabaseUrl, anonKey, { auth: { persistSession: false } });
   const clientB = createClient(supabaseUrl, anonKey, { auth: { persistSession: false } });
 
-  const ts = Date.now();
   const pw = "LiveAudit#2026!";
-  const emailA = `live.a.${ts}@test.liftr.app`;
-  const emailB = `live.b.${ts}@test.liftr.app`;
+  const emailA = "live.a@test.liftr.local";
+  const emailB = "live.b@test.liftr.local";
+  assertSafeLocalTestEmail(emailA);
+  assertSafeLocalTestEmail(emailB);
+
+  const { data: existingList } = await admin.auth.admin.listUsers();
+  for (const u of existingList?.users || []) {
+    if (u.email === emailA || u.email === emailB) {
+      await admin.auth.admin.deleteUser(u.id);
+    }
+  }
 
   const { data: uA } = await admin.auth.admin.createUser({ email: emailA, password: pw, email_confirm: true });
   const { data: uB } = await admin.auth.admin.createUser({ email: emailB, password: pw, email_confirm: true });
   assert.ok(uA.user && uB.user);
+
+  const benchId = "00000000-0000-0000-0000-000000000101";
+  await sql`
+    INSERT INTO public.exercises (id, name, primary_muscle_group, equipment, is_system)
+    VALUES (${benchId}, 'Barbell Bench Press', 'chest', 'barbell', true)
+    ON CONFLICT (id) DO NOTHING
+  `;
+  await sql.end();
 
   await clientA.auth.signInWithPassword({ email: emailA, password: pw });
   await clientB.auth.signInWithPassword({ email: emailB, password: pw });
@@ -405,7 +426,6 @@ async function runTests() {
   const sessId = crypto.randomUUID();
   const seId = crypto.randomUUID();
   const setId = crypto.randomUUID();
-  const benchId = "00000000-0000-0000-0000-000000000101";
 
   const { error: e1 } = await clientA.from("workout_sessions").upsert({
     id: sessId,
