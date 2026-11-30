@@ -2,6 +2,11 @@ import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { WorkoutSessionItem, PersonalRecordItem, SetLogItem } from "@/types";
 import { calculate1RM, calculateVolume } from "@/lib/calculations/strength";
+import {
+  syncCompletedSessionToSupabase,
+  deleteWorkoutSessionFromSupabase,
+  syncPersonalRecordToSupabase,
+} from "@/lib/sync/supabaseSync";
 
 interface HistoryStore {
   sessions: WorkoutSessionItem[];
@@ -89,6 +94,12 @@ export const useHistoryStore = create<HistoryStore>()(
           personalRecords: mergedPRs,
         });
 
+        // Sync new PRs and completed session to Supabase
+        newPRs.forEach((pr) => {
+          syncPersonalRecordToSupabase(pr).catch(() => {});
+        });
+        syncCompletedSessionToSupabase(newSession).catch(() => {});
+
         return { newPRs };
       },
 
@@ -97,12 +108,15 @@ export const useHistoryStore = create<HistoryStore>()(
           sessions: state.sessions.map((s) => (s.id === id ? { ...s, ...updates } : s)),
         }));
         get().recalculatePRs();
+        const updated = get().sessions.find((s) => s.id === id);
+        if (updated) syncCompletedSessionToSupabase(updated).catch(() => {});
       },
 
       deleteHistoricalSession: (id) => {
         set((state) => ({
           sessions: state.sessions.filter((s) => s.id !== id),
         }));
+        deleteWorkoutSessionFromSupabase(id).catch(() => {});
         get().recalculatePRs();
       },
 

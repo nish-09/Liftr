@@ -6,17 +6,20 @@ import {
   clearAllUserBrowserData,
   reconcileClientSessionOwner,
 } from "@/lib/offline/sessionIsolation";
+import { hydrateAllUserData } from "@/lib/sync/hydration";
 
 interface UserContextValue {
   userId: string;
   displayName: string;
   email: string | null;
+  isHydrated: boolean;
 }
 
 const UserContext = createContext<UserContextValue>({
   userId: "",
   displayName: "Athlete",
   email: null,
+  isHydrated: false,
 });
 
 export function UserProvider({
@@ -31,10 +34,27 @@ export function UserProvider({
   children: React.ReactNode;
 }) {
   const [isolated, setIsolated] = useState(false);
+  const [isHydrated, setIsHydrated] = useState(false);
 
   useLayoutEffect(() => {
     reconcileClientSessionOwner(userId);
     setIsolated(true);
+  }, [userId]);
+
+  useEffect(() => {
+    if (!userId) return;
+
+    // Hydrate all stores from Supabase cloud PostgreSQL
+    let isMounted = true;
+    hydrateAllUserData(userId).then(() => {
+      if (isMounted) {
+        setIsHydrated(true);
+      }
+    });
+
+    return () => {
+      isMounted = false;
+    };
   }, [userId]);
 
   useEffect(() => {
@@ -57,7 +77,7 @@ export function UserProvider({
 
   return (
     <UserContext.Provider
-      value={{ userId, displayName: resolvedName, email: email ?? null }}
+      value={{ userId, displayName: resolvedName, email: email ?? null, isHydrated }}
     >
       {isolated ? children : null}
     </UserContext.Provider>

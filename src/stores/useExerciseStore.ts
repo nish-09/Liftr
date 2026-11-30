@@ -2,6 +2,10 @@ import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { Exercise } from "@/types";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
+import {
+  syncCustomExerciseToSupabase,
+  deleteCustomExerciseFromSupabase,
+} from "@/lib/sync/supabaseSync";
 
 interface ExerciseStore {
   exercises: Exercise[];
@@ -54,7 +58,7 @@ export const useExerciseStore = create<ExerciseStore>()(
       addExercise: (exerciseData) => {
         const newEx: Exercise = {
           ...exerciseData,
-          id: `custom-${crypto.randomUUID()}`,
+          id: crypto.randomUUID(),
           isSystem: false,
           isArchived: false,
           createdAt: new Date().toISOString(),
@@ -64,6 +68,10 @@ export const useExerciseStore = create<ExerciseStore>()(
         set((state) => ({
           exercises: [newEx, ...state.exercises],
         }));
+
+        syncCustomExerciseToSupabase(newEx).catch((err) =>
+          console.error("Failed to sync custom exercise to Supabase:", err)
+        );
 
         return newEx;
       },
@@ -76,6 +84,11 @@ export const useExerciseStore = create<ExerciseStore>()(
               : ex
           ),
         }));
+
+        const updated = get().exercises.find((ex) => ex.id === id);
+        if (updated && !updated.isSystem) {
+          syncCustomExerciseToSupabase(updated).catch(() => {});
+        }
       },
 
       deleteExercise: (id) => {
@@ -85,6 +98,8 @@ export const useExerciseStore = create<ExerciseStore>()(
             ? state.deletedExerciseIds
             : [...state.deletedExerciseIds, id],
         }));
+
+        deleteCustomExerciseFromSupabase(id).catch(() => {});
       },
 
       toggleFavorite: (id) => {

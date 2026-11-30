@@ -3,6 +3,10 @@ import { persist, createJSONStorage } from "zustand/middleware";
 import { getActiveClientUserId } from "@/lib/offline/db";
 import type { WorkoutSessionItem, SessionExerciseItem, SetLogItem, SetType } from "@/types";
 import { calculateVolume } from "@/lib/calculations/strength";
+import {
+  syncCompletedSessionToSupabase,
+  deleteWorkoutSessionFromSupabase,
+} from "@/lib/sync/supabaseSync";
 
 interface RestTimerState {
   remainingSeconds: number;
@@ -121,6 +125,11 @@ export const useWorkoutStore = create<WorkoutStore>()(
             isRunning: false,
           },
         });
+
+        // Persist completed workout to Supabase
+        syncCompletedSessionToSupabase(completedSession).catch((err) =>
+          console.error("Failed to sync completed workout to Supabase:", err)
+        );
 
         return completedSession;
       },

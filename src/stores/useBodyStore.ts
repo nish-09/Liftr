@@ -8,6 +8,13 @@ import {
   WeightUnit,
   MeasurementUnit,
 } from "@/types";
+import {
+  syncWeightLogToSupabase,
+  deleteWeightLogFromSupabase,
+  syncMeasurementToSupabase,
+  deleteMeasurementFromSupabase,
+  syncBodyProfileToSupabase,
+} from "@/lib/sync/supabaseSync";
 
 const EMPTY_BODY_PROFILE: UserBodyProfile = {
   id: "profile-default",
@@ -61,6 +68,9 @@ export const useBodyStore = create<BodyStore>()(
         set((state) => ({
           userBodyProfile: { ...state.userBodyProfile, ...updates },
         }));
+        syncBodyProfileToSupabase(get().userBodyProfile).catch((err) =>
+          console.error("Failed to sync body profile to Supabase:", err)
+        );
       },
 
       logWeight: (weight, unit = "kg", recordedAt, notes, allowDuplicate = false) => {
@@ -79,7 +89,7 @@ export const useBodyStore = create<BodyStore>()(
         }
 
         const newLog: WeightLogItem = {
-          id: `wl-${crypto.randomUUID()}`,
+          id: crypto.randomUUID(),
           userId: getActiveClientUserId(),
           weight: Number(weight.toFixed(2)),
           unit,
@@ -92,6 +102,11 @@ export const useBodyStore = create<BodyStore>()(
         );
 
         set({ weightLogs: updated });
+
+        syncWeightLogToSupabase(newLog).catch((err) =>
+          console.error("Failed to sync weight log to Supabase:", err)
+        );
+
         return { success: true };
       },
 
@@ -99,18 +114,23 @@ export const useBodyStore = create<BodyStore>()(
         set((state) => ({
           weightLogs: state.weightLogs.map((w) => (w.id === id ? { ...w, ...updates } : w)),
         }));
+        const updated = get().weightLogs.find((w) => w.id === id);
+        if (updated) {
+          syncWeightLogToSupabase(updated).catch(() => {});
+        }
       },
 
       deleteWeightLog: (id) => {
         set((state) => ({
           weightLogs: state.weightLogs.filter((w) => w.id !== id),
         }));
+        deleteWeightLogFromSupabase(id).catch(() => {});
       },
 
       logMeasurement: (measurementType, value, unit = "cm", recordedAt, notes, customName) => {
         const dateStr = recordedAt || new Date().toISOString().split("T")[0];
         const newMeasurement: BodyMeasurementItem = {
-          id: `bm-${crypto.randomUUID()}`,
+          id: crypto.randomUUID(),
           userId: getActiveClientUserId(),
           measurementType,
           value: Number(value.toFixed(2)),
@@ -125,6 +145,10 @@ export const useBodyStore = create<BodyStore>()(
             (a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime()
           ),
         }));
+
+        syncMeasurementToSupabase(newMeasurement).catch((err) =>
+          console.error("Failed to sync measurement to Supabase:", err)
+        );
       },
 
       updateMeasurement: (id, updates) => {
@@ -133,12 +157,17 @@ export const useBodyStore = create<BodyStore>()(
             m.id === id ? { ...m, ...updates } : m
           ),
         }));
+        const updated = get().bodyMeasurements.find((m) => m.id === id);
+        if (updated) {
+          syncMeasurementToSupabase(updated).catch(() => {});
+        }
       },
 
       deleteMeasurement: (id) => {
         set((state) => ({
           bodyMeasurements: state.bodyMeasurements.filter((m) => m.id !== id),
         }));
+        deleteMeasurementFromSupabase(id).catch(() => {});
       },
 
       getLatestWeight: () => {

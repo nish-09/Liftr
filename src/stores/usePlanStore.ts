@@ -2,6 +2,12 @@ import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { getActiveClientUserId } from "@/lib/offline/db";
 import { WorkoutPlanItem, PlanDayItem, PlanExerciseItem } from "@/types";
+import {
+  syncWorkoutPlanToSupabase,
+  deleteWorkoutPlanFromSupabase,
+  deletePlanDayFromSupabase,
+  deletePlanExerciseFromSupabase,
+} from "@/lib/sync/supabaseSync";
 
 export type TrainingPhase = "Bulking" | "Recomp" | "Cutting" | "Strength" | "Custom";
 
@@ -39,8 +45,10 @@ export const usePlanStore = create<PlanStore>()(
       plans: [],
 
       createPlan: (name, description, phase = "Bulking") => {
+        const newPlanId = crypto.randomUUID();
+        const newDayId = crypto.randomUUID();
         const newPlan: WorkoutPlanItem = {
-          id: `plan-${crypto.randomUUID()}`,
+          id: newPlanId,
           userId: getActiveClientUserId(),
           name,
           description: description || "",
@@ -50,19 +58,23 @@ export const usePlanStore = create<PlanStore>()(
           updatedAt: new Date().toISOString(),
           days: [
             {
-              id: `day-${crypto.randomUUID()}`,
-              planId: "",
+              id: newDayId,
+              planId: newPlanId,
               dayNumber: 1,
               name: "Day 1 - Push",
               exercises: [],
             },
           ],
         };
-        newPlan.days[0].planId = newPlan.id;
 
         set((state) => ({
           plans: [newPlan, ...state.plans],
         }));
+
+        // Async sync to Supabase
+        syncWorkoutPlanToSupabase(newPlan).catch((err) =>
+          console.error("Failed to sync new plan to Supabase:", err)
+        );
 
         return newPlan;
       },
@@ -73,21 +85,31 @@ export const usePlanStore = create<PlanStore>()(
             p.id === id ? { ...p, ...updates, updatedAt: new Date().toISOString() } : p
           ),
         }));
+
+        const updated = get().plans.find((p) => p.id === id);
+        if (updated) {
+          syncWorkoutPlanToSupabase(updated).catch((err) =>
+            console.error("Failed to sync updated plan to Supabase:", err)
+          );
+        }
       },
 
       deletePlan: (id) => {
         set((state) => ({
           plans: state.plans.filter((p) => p.id !== id),
         }));
+        deleteWorkoutPlanFromSupabase(id).catch((err) =>
+          console.error("Failed to delete plan from Supabase:", err)
+        );
       },
 
       duplicatePlan: (id) => {
         const original = get().plans.find((p) => p.id === id);
         if (!original) return;
 
-        const newPlanId = `plan-${crypto.randomUUID()}`;
+        const newPlanId = crypto.randomUUID();
         const clonedDays: PlanDayItem[] = original.days.map((d, dIdx) => {
-          const newDayId = `day-${crypto.randomUUID()}`;
+          const newDayId = crypto.randomUUID();
           return {
             ...d,
             id: newDayId,
@@ -95,7 +117,7 @@ export const usePlanStore = create<PlanStore>()(
             dayNumber: dIdx + 1,
             exercises: d.exercises.map((e) => ({
               ...e,
-              id: `pe-${crypto.randomUUID()}`,
+              id: crypto.randomUUID(),
               planDayId: newDayId,
             })),
           };
@@ -114,6 +136,10 @@ export const usePlanStore = create<PlanStore>()(
         set((state) => ({
           plans: [duplicated, ...state.plans],
         }));
+
+        syncWorkoutPlanToSupabase(duplicated).catch((err) =>
+          console.error("Failed to sync duplicated plan to Supabase:", err)
+        );
       },
 
       setActivePlan: (id) => {
@@ -123,6 +149,11 @@ export const usePlanStore = create<PlanStore>()(
             isActive: p.id === id,
           })),
         }));
+
+        // Sync active status for all plans
+        get().plans.forEach((p) => {
+          syncWorkoutPlanToSupabase(p).catch(() => {});
+        });
       },
 
       addDayToPlan: (planId, dayName) => {
@@ -130,7 +161,7 @@ export const usePlanStore = create<PlanStore>()(
           plans: state.plans.map((p) => {
             if (p.id !== planId) return p;
             const newDay: PlanDayItem = {
-              id: `day-${crypto.randomUUID()}`,
+              id: crypto.randomUUID(),
               planId,
               dayNumber: p.days.length + 1,
               name: dayName,
@@ -143,6 +174,9 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
 
       removeDayFromPlan: (planId, dayId) => {
@@ -158,6 +192,10 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        deletePlanDayFromSupabase(dayId).catch(() => {});
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
 
       duplicateDayInPlan: (planId, dayId) => {
@@ -167,7 +205,7 @@ export const usePlanStore = create<PlanStore>()(
             const targetDay = p.days.find((d) => d.id === dayId);
             if (!targetDay) return p;
 
-            const newDayId = `day-${crypto.randomUUID()}`;
+            const newDayId = crypto.randomUUID();
             const clonedDay: PlanDayItem = {
               ...targetDay,
               id: newDayId,
@@ -175,7 +213,7 @@ export const usePlanStore = create<PlanStore>()(
               dayNumber: p.days.length + 1,
               exercises: targetDay.exercises.map((e) => ({
                 ...e,
-                id: `pe-${crypto.randomUUID()}`,
+                id: crypto.randomUUID(),
                 planDayId: newDayId,
               })),
             };
@@ -187,6 +225,9 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
 
       updateDayName: (planId, dayId, name) => {
@@ -199,6 +240,9 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
 
       addExerciseToDay: (planId, dayId, exerciseId, targets) => {
@@ -210,7 +254,7 @@ export const usePlanStore = create<PlanStore>()(
               days: p.days.map((d) => {
                 if (d.id !== dayId) return d;
                 const newPlanExercise: PlanExerciseItem = {
-                  id: `pe-${crypto.randomUUID()}`,
+                  id: crypto.randomUUID(),
                   planDayId: dayId,
                   exerciseId,
                   orderInDay: d.exercises.length + 1,
@@ -235,6 +279,9 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
 
       removeExerciseFromDay: (planId, dayId, planExerciseId) => {
@@ -252,6 +299,10 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        deletePlanExerciseFromSupabase(planExerciseId).catch(() => {});
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
 
       updatePlanExercise: (planId, dayId, planExerciseId, updates) => {
@@ -272,6 +323,9 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
 
       moveExerciseOrder: (planId, dayId, planExerciseId, direction) => {
@@ -300,6 +354,9 @@ export const usePlanStore = create<PlanStore>()(
             };
           }),
         }));
+
+        const updated = get().plans.find((p) => p.id === planId);
+        if (updated) syncWorkoutPlanToSupabase(updated).catch(() => {});
       },
     }),
     {
