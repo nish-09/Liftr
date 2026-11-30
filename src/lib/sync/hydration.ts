@@ -28,20 +28,175 @@ import {
   PlanExerciseItem,
 } from "@/types";
 
-interface HydrationResult {
+export type HydrationErrorType = "network" | "auth" | "timeout" | "unknown";
+
+export interface HydrationResult {
   success: boolean;
+  errorType?: HydrationErrorType;
   error?: string;
 }
 
+const HYDRATION_TTL_MS = 60_000;
+const HYDRATION_TIMEOUT_MS = 12_000;
+const INITIAL_SESSION_LIMIT = 30;
+const WEIGHT_LOG_INITIAL_LIMIT = 90;
+const MEASUREMENT_INITIAL_LIMIT = 60;
+
+const WORKOUT_SESSION_SELECT = `
+  id,
+  name,
+  plan_id,
+  plan_day_id,
+  phase_id,
+  started_at,
+  completed_at,
+  duration_seconds,
+  is_paused,
+  accumulated_elapsed_ms,
+  current_segment_started_at,
+  paused_at,
+  status,
+  notes,
+  total_volume,
+  idempotency_key,
+  updated_at,
+  session_exercises (
+    id,
+    exercise_id,
+    order_in_session,
+    min_reps,
+    max_reps,
+    rest_duration,
+    progression_increment,
+    notes,
+    is_completed,
+    superset_group,
+    set_logs (
+      id,
+      set_number,
+      set_type,
+      weight,
+      reps,
+      is_completed,
+      rpe,
+      previous_weight,
+      previous_reps,
+      target_weight,
+      target_reps,
+      notes
+    )
+  )
+`;
+
 const inFlightHydrationByUser = new Map<string, Promise<HydrationResult>>();
+const lastHydratedAtByUser = new Map<string, number>();
+const hasMoreHistoryByUser = new Map<string, boolean>();
+const inFlightHistoryLoadByUser = new Map<string, Promise<{ loadedCount: number; error?: string }>>();
+
+class HydrationTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`Request timed out after ${Math.round(ms / 1000)}s`);
+    this.name = "HydrationTimeoutError";
+  }
+}
+
+function withTimeout<T>(promise: PromiseLike<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new HydrationTimeoutError(ms));
+    }, ms);
+    Promise.resolve(promise).then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function classifyHydrationError(err: unknown): { errorType: HydrationErrorType; message: string } {
+  if (err instanceof HydrationTimeoutError) {
+    return {
+      errorType: "timeout",
+      message: "Loading your data timed out. Please check your connection and try again.",
+    };
+  }
+  const msg = err instanceof Error ? err.message : String(err || "Unknown error");
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes("jwt") ||
+    lower.includes("auth") ||
+    lower.includes("401") ||
+    lower.includes("403") ||
+    lower.includes("not authenticated") ||
+    lower.includes("permission denied")
+  ) {
+    return {
+      errorType: "auth",
+      message: "Your session expired or needs verification. Please sign in again or retry.",
+    };
+  }
+  if (
+    lower.includes("fetch") ||
+    lower.includes("network") ||
+    lower.includes("offline") ||
+    lower.includes("enotfound") ||
+    lower.includes("econn")
+  ) {
+    return {
+      errorType: "network",
+      message: "Unable to reach the cloud database. Check your internet connection.",
+    };
+  }
+  return {
+    errorType: "unknown",
+    message: msg || "Failed to load your workout data.",
+  };
+}
+
+/**
+ * Clears cached hydration freshness and pagination flags (used on logout / account switch).
+ */
+export function clearHydrationCache(userId?: string): void {
+  if (userId) {
+    lastHydratedAtByUser.delete(userId);
+    hasMoreHistoryByUser.delete(userId);
+    inFlightHistoryLoadByUser.delete(userId);
+    return;
+  }
+  lastHydratedAtByUser.clear();
+  hasMoreHistoryByUser.clear();
+  inFlightHistoryLoadByUser.clear();
+}
+
+/**
+ * Returns whether additional older workout sessions may exist beyond the initial batch.
+ */
+export function hasMoreWorkoutHistory(userId: string): boolean {
+  return Boolean(hasMoreHistoryByUser.get(userId));
+}
 
 /**
  * Fetches all user data from Supabase PostgreSQL and hydrates the local Zustand stores.
  * Always restores offline IndexedDB workout state immediately if offline or network fails.
- * Deduplicates concurrent calls per userId to prevent duplicate recovery races.
+ * Deduplicates concurrent calls per userId and honors the 60s freshness TTL unless `force: true`.
  */
-export async function hydrateAllUserData(userId: string): Promise<HydrationResult> {
-  if (!userId) return { success: false, error: "No userId provided" };
+export async function hydrateAllUserData(
+  userId: string,
+  options?: { force?: boolean }
+): Promise<HydrationResult> {
+  if (!userId) return { success: false, errorType: "auth", error: "No userId provided" };
+
+  if (!options?.force) {
+    const lastSuccessAt = lastHydratedAtByUser.get(userId);
+    if (lastSuccessAt && Date.now() - lastSuccessAt < HYDRATION_TTL_MS) {
+      return { success: true };
+    }
+  }
 
   const existing = inFlightHydrationByUser.get(userId);
   if (existing) return existing;
@@ -93,99 +248,83 @@ async function performHydration(userId: string): Promise<HydrationResult> {
       sessionsRes,
       prsRes,
       customExercisesRes,
-    ] = await Promise.all([
-      supabase.from("user_preferences").select("*").eq("user_id", userId).maybeSingle(),
-      supabase.from("user_body_profiles").select("*").eq("user_id", userId).maybeSingle(),
-      supabase.from("weight_logs").select("*").eq("user_id", userId).order("recorded_at", { ascending: false }),
-      supabase.from("body_measurements").select("*").eq("user_id", userId).order("recorded_at", { ascending: false }),
-      supabase
-        .from("workout_plans")
-        .select(`
-          id,
-          name,
-          description,
-          phase_id,
-          is_active,
-          created_at,
-          updated_at,
-          plan_days (
+    ] = await withTimeout(
+      Promise.all([
+        supabase.from("user_preferences").select("*").eq("user_id", userId).maybeSingle(),
+        supabase.from("user_body_profiles").select("*").eq("user_id", userId).maybeSingle(),
+        supabase
+          .from("weight_logs")
+          .select("*")
+          .eq("user_id", userId)
+          .order("recorded_at", { ascending: false })
+          .limit(WEIGHT_LOG_INITIAL_LIMIT),
+        supabase
+          .from("body_measurements")
+          .select("*")
+          .eq("user_id", userId)
+          .order("recorded_at", { ascending: false })
+          .limit(MEASUREMENT_INITIAL_LIMIT),
+        supabase
+          .from("workout_plans")
+          .select(`
             id,
-            day_number,
             name,
-            notes,
-            plan_exercises (
+            description,
+            phase_id,
+            is_active,
+            created_at,
+            updated_at,
+            plan_days (
               id,
-              exercise_id,
-              order_in_day,
-              target_sets,
-              min_reps,
-              max_reps,
-              default_weight,
-              rest_duration,
-              progression_increment,
-              progression_enabled,
+              day_number,
+              name,
               notes,
-              set_type,
-              warmup_sets,
-              drop_sets,
-              superset_group
+              plan_exercises (
+                id,
+                exercise_id,
+                order_in_day,
+                target_sets,
+                min_reps,
+                max_reps,
+                default_weight,
+                rest_duration,
+                progression_increment,
+                progression_enabled,
+                notes,
+                set_type,
+                warmup_sets,
+                drop_sets,
+                superset_group
+              )
             )
-          )
-        `)
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false }),
-      supabase
-        .from("workout_sessions")
-        .select(`
-          id,
-          name,
-          plan_id,
-          plan_day_id,
-          phase_id,
-          started_at,
-          completed_at,
-          duration_seconds,
-          is_paused,
-          accumulated_elapsed_ms,
-          current_segment_started_at,
-          paused_at,
-          status,
-          notes,
-          total_volume,
-          idempotency_key,
-          updated_at,
-          session_exercises (
-            id,
-            exercise_id,
-            order_in_session,
-            min_reps,
-            max_reps,
-            rest_duration,
-            progression_increment,
-            notes,
-            is_completed,
-            superset_group,
-            set_logs (
-              id,
-              set_number,
-              set_type,
-              weight,
-              reps,
-              is_completed,
-              rpe,
-              previous_weight,
-              previous_reps,
-              target_weight,
-              target_reps,
-              notes
-            )
-          )
-        `)
-        .eq("user_id", userId)
-        .order("started_at", { ascending: false }),
-      supabase.from("personal_records").select("*").eq("user_id", userId),
-      supabase.from("exercises").select("*").eq("user_id", userId).eq("is_system", false),
-    ]);
+          `)
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("workout_sessions")
+          .select(WORKOUT_SESSION_SELECT)
+          .eq("user_id", userId)
+          .order("started_at", { ascending: false })
+          .limit(INITIAL_SESSION_LIMIT),
+        supabase.from("personal_records").select("*").eq("user_id", userId),
+        supabase.from("exercises").select("*").eq("user_id", userId).eq("is_system", false),
+      ]),
+      HYDRATION_TIMEOUT_MS
+    );
+
+    const firstQueryError =
+      prefsRes.error ||
+      bodyProfileRes.error ||
+      weightLogsRes.error ||
+      measurementsRes.error ||
+      plansRes.error ||
+      sessionsRes.error ||
+      prsRes.error ||
+      customExercisesRes.error;
+
+    if (firstQueryError) {
+      throw new Error(firstQueryError.message || "Supabase hydration failed");
+    }
 
     // --- 1. HYDRATE PREFERENCES STORE ---
     if (prefsRes.data) {
@@ -351,109 +490,10 @@ async function performHydration(userId: string): Promise<HydrationResult> {
 
     // --- 5. HYDRATE WORKOUT SESSIONS (HISTORY + ACTIVE/PAUSED RECOVERY) ---
     if (sessionsRes.data) {
-      const parsedSessions: WorkoutSessionItem[] = sessionsRes.data.map(
-        (s: Record<string, unknown>) => {
-          const rawSEs = (s.session_exercises as Record<string, unknown>[]) || [];
-          const sessionExercises: SessionExerciseItem[] = rawSEs
-            .sort((a, b) => Number(a.order_in_session) - Number(b.order_in_session))
-            .map((se) => {
-              const rawSets = (se.set_logs as Record<string, unknown>[]) || [];
-              const sets: SetLogItem[] = rawSets
-                .sort((a, b) => Number(a.set_number) - Number(b.set_number))
-                .map((sl) => ({
-                  id: String(sl.id),
-                  sessionExerciseId: String(se.id),
-                  sessionId: String(s.id),
-                  exerciseId: String(se.exercise_id),
-                  setNumber: Number(sl.set_number),
-                  setType: (sl.set_type as SetLogItem["setType"]) || "normal",
-                  weight: Number(sl.weight) || 0,
-                  reps: Number(sl.reps) || 0,
-                  isCompleted: Boolean(sl.is_completed),
-                  rpe: sl.rpe ? Number(sl.rpe) : null,
-                  previousWeight:
-                    sl.previous_weight !== null && sl.previous_weight !== undefined
-                      ? Number(sl.previous_weight)
-                      : null,
-                  previousReps:
-                    sl.previous_reps !== null && sl.previous_reps !== undefined
-                      ? Number(sl.previous_reps)
-                      : null,
-                  targetWeight:
-                    sl.target_weight !== null && sl.target_weight !== undefined
-                      ? Number(sl.target_weight)
-                      : null,
-                  targetReps:
-                    sl.target_reps !== null && sl.target_reps !== undefined
-                      ? Number(sl.target_reps)
-                      : null,
-                  notes: (sl.notes as string) || null,
-                }));
-
-              return {
-                id: String(se.id),
-                sessionId: String(s.id),
-                exerciseId: String(se.exercise_id),
-                orderInSession: Number(se.order_in_session),
-                minReps:
-                  se.min_reps !== null && se.min_reps !== undefined
-                    ? Number(se.min_reps)
-                    : null,
-                maxReps:
-                  se.max_reps !== null && se.max_reps !== undefined
-                    ? Number(se.max_reps)
-                    : null,
-                restDuration:
-                  se.rest_duration !== null && se.rest_duration !== undefined
-                    ? Number(se.rest_duration)
-                    : null,
-                progressionIncrement:
-                  se.progression_increment !== null && se.progression_increment !== undefined
-                    ? Number(se.progression_increment)
-                    : null,
-                notes: (se.notes as string) || null,
-                isCompleted: Boolean(se.is_completed),
-                supersetGroup: (se.superset_group as string) || null,
-                sets,
-              };
-            });
-
-          const isPaused = Boolean(s.is_paused);
-          const dbStatus = String(s.status || "completed");
-          const resolvedStatus: WorkoutSessionItem["status"] =
-            dbStatus === "active" && isPaused
-              ? "paused"
-              : (dbStatus as WorkoutSessionItem["status"]);
-
-          return {
-            id: String(s.id),
-            userId,
-            name: String(s.name),
-            planId: (s.plan_id as string) || null,
-            planDayId: (s.plan_day_id as string) || null,
-            phaseId: (s.phase_id as string) || null,
-            startedAt: String(s.started_at),
-            completedAt: (s.completed_at as string) || null,
-            durationSeconds: Number(s.duration_seconds) || 0,
-            accumulatedElapsedMs:
-              s.accumulated_elapsed_ms !== null && s.accumulated_elapsed_ms !== undefined
-                ? Number(s.accumulated_elapsed_ms)
-                : (Number(s.duration_seconds) || 0) * 1000,
-            currentSegmentStartedAt:
-              s.current_segment_started_at !== null && s.current_segment_started_at !== undefined
-                ? Number(s.current_segment_started_at)
-                : null,
-            pausedAt:
-              s.paused_at !== null && s.paused_at !== undefined ? Number(s.paused_at) : null,
-            isPaused,
-            updatedAt: s.updated_at ? new Date(String(s.updated_at)).getTime() : undefined,
-            status: resolvedStatus,
-            notes: (s.notes as string) || null,
-            totalVolume: Number(s.total_volume) || 0,
-            idempotencyKey: (s.idempotency_key as string) || null,
-            exercises: sessionExercises,
-          };
-        }
+      const rawRows = sessionsRes.data as Record<string, unknown>[];
+      hasMoreHistoryByUser.set(userId, rawRows.length >= INITIAL_SESSION_LIMIT);
+      const parsedSessions: WorkoutSessionItem[] = rawRows.map((s) =>
+        parseWorkoutSessionRow(s, userId)
       );
 
       const completedHistory = parsedSessions.filter((s) => s.status === "completed");
@@ -509,10 +549,179 @@ async function performHydration(userId: string): Promise<HydrationResult> {
       useHistoryStore.setState((state) => ({ ...state, personalRecords: parsedPRs }));
     }
 
+    lastHydratedAtByUser.set(userId, Date.now());
     return { success: true };
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("Hydration from Supabase error:", msg);
-    return { success: false, error: msg };
+    const classified = classifyHydrationError(err);
+    console.error("Hydration from Supabase error:", classified.message);
+    return { success: false, errorType: classified.errorType, error: classified.message };
   }
+}
+
+function parseWorkoutSessionRow(s: Record<string, unknown>, userId: string): WorkoutSessionItem {
+  const rawSEs = (s.session_exercises as Record<string, unknown>[]) || [];
+  const sessionExercises: SessionExerciseItem[] = rawSEs
+    .sort((a, b) => Number(a.order_in_session) - Number(b.order_in_session))
+    .map((se) => {
+      const rawSets = (se.set_logs as Record<string, unknown>[]) || [];
+      const sets: SetLogItem[] = rawSets
+        .sort((a, b) => Number(a.set_number) - Number(b.set_number))
+        .map((sl) => ({
+          id: String(sl.id),
+          sessionExerciseId: String(se.id),
+          sessionId: String(s.id),
+          exerciseId: String(se.exercise_id),
+          setNumber: Number(sl.set_number),
+          setType: (sl.set_type as SetLogItem["setType"]) || "normal",
+          weight: Number(sl.weight) || 0,
+          reps: Number(sl.reps) || 0,
+          isCompleted: Boolean(sl.is_completed),
+          rpe: sl.rpe ? Number(sl.rpe) : null,
+          previousWeight:
+            sl.previous_weight !== null && sl.previous_weight !== undefined
+              ? Number(sl.previous_weight)
+              : null,
+          previousReps:
+            sl.previous_reps !== null && sl.previous_reps !== undefined
+              ? Number(sl.previous_reps)
+              : null,
+          targetWeight:
+            sl.target_weight !== null && sl.target_weight !== undefined
+              ? Number(sl.target_weight)
+              : null,
+          targetReps:
+            sl.target_reps !== null && sl.target_reps !== undefined
+              ? Number(sl.target_reps)
+              : null,
+          notes: (sl.notes as string) || null,
+        }));
+
+      return {
+        id: String(se.id),
+        sessionId: String(s.id),
+        exerciseId: String(se.exercise_id),
+        orderInSession: Number(se.order_in_session),
+        minReps:
+          se.min_reps !== null && se.min_reps !== undefined ? Number(se.min_reps) : null,
+        maxReps:
+          se.max_reps !== null && se.max_reps !== undefined ? Number(se.max_reps) : null,
+        restDuration:
+          se.rest_duration !== null && se.rest_duration !== undefined
+            ? Number(se.rest_duration)
+            : null,
+        progressionIncrement:
+          se.progression_increment !== null && se.progression_increment !== undefined
+            ? Number(se.progression_increment)
+            : null,
+        notes: (se.notes as string) || null,
+        isCompleted: Boolean(se.is_completed),
+        supersetGroup: (se.superset_group as string) || null,
+        sets,
+      };
+    });
+
+  const isPaused = Boolean(s.is_paused);
+  const dbStatus = String(s.status || "completed");
+  const resolvedStatus: WorkoutSessionItem["status"] =
+    dbStatus === "active" && isPaused
+      ? "paused"
+      : (dbStatus as WorkoutSessionItem["status"]);
+
+  return {
+    id: String(s.id),
+    userId,
+    name: String(s.name),
+    planId: (s.plan_id as string) || null,
+    planDayId: (s.plan_day_id as string) || null,
+    phaseId: (s.phase_id as string) || null,
+    startedAt: String(s.started_at),
+    completedAt: (s.completed_at as string) || null,
+    durationSeconds: Number(s.duration_seconds) || 0,
+    accumulatedElapsedMs:
+      s.accumulated_elapsed_ms !== null && s.accumulated_elapsed_ms !== undefined
+        ? Number(s.accumulated_elapsed_ms)
+        : (Number(s.duration_seconds) || 0) * 1000,
+    currentSegmentStartedAt:
+      s.current_segment_started_at !== null && s.current_segment_started_at !== undefined
+        ? Number(s.current_segment_started_at)
+        : null,
+    pausedAt: s.paused_at !== null && s.paused_at !== undefined ? Number(s.paused_at) : null,
+    isPaused,
+    updatedAt: s.updated_at ? new Date(String(s.updated_at)).getTime() : undefined,
+    status: resolvedStatus,
+    notes: (s.notes as string) || null,
+    totalVolume: Number(s.total_volume) || 0,
+    idempotencyKey: (s.idempotency_key as string) || null,
+    exercises: sessionExercises,
+  };
+}
+
+/**
+ * Tier-2 lazy pagination: loads remaining completed workout sessions beyond the initial 30
+ * for analytics/history routes without blocking initial app hydration.
+ */
+export async function loadRemainingWorkoutHistory(
+  userId: string
+): Promise<{ loadedCount: number; error?: string }> {
+  if (!userId || !hasMoreHistoryByUser.get(userId)) {
+    return { loadedCount: 0 };
+  }
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    return { loadedCount: 0 };
+  }
+
+  const existing = inFlightHistoryLoadByUser.get(userId);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const supabase = createClient();
+      const { data, error } = await withTimeout(
+        supabase
+          .from("workout_sessions")
+          .select(WORKOUT_SESSION_SELECT)
+          .eq("user_id", userId)
+          .eq("status", "completed")
+          .order("started_at", { ascending: false })
+          .range(INITIAL_SESSION_LIMIT, INITIAL_SESSION_LIMIT + 499),
+        HYDRATION_TIMEOUT_MS
+      );
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      const parsedMore = (data || []).map((row) =>
+        parseWorkoutSessionRow(row as Record<string, unknown>, userId)
+      );
+
+      hasMoreHistoryByUser.set(userId, false);
+
+      if (parsedMore.length > 0) {
+        useHistoryStore.setState((state) => {
+          const merged = new Map<string, WorkoutSessionItem>();
+          for (const s of state.sessions) merged.set(s.id, s);
+          for (const s of parsedMore) {
+            if (!merged.has(s.id)) merged.set(s.id, s);
+          }
+          return {
+            ...state,
+            sessions: Array.from(merged.values()).sort(
+              (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+            ),
+          };
+        });
+      }
+
+      return { loadedCount: parsedMore.length };
+    } catch (err) {
+      const classified = classifyHydrationError(err);
+      return { loadedCount: 0, error: classified.message };
+    } finally {
+      inFlightHistoryLoadByUser.delete(userId);
+    }
+  })();
+
+  inFlightHistoryLoadByUser.set(userId, task);
+  return task;
 }

@@ -18,6 +18,7 @@ import { calculateVolume } from "@/lib/calculations/strength";
 import { formatDuration, cn } from "@/lib/utils";
 import { SetType, SetLogItem, SessionExerciseItem, PersonalRecordItem, MuscleGroup } from "@/types";
 import { PastelCard, PastelBadge, PageHeader } from "@/components/ui/DesignSystem";
+import { WorkoutsSkeleton } from "@/components/skeletons/DashboardSkeletons";
 import {
   Play,
   Check,
@@ -88,7 +89,7 @@ export default function WorkoutsPage() {
     setMounted(true);
   }, []);
 
-  if (!mounted) return null;
+  if (!mounted) return <WorkoutsSkeleton />;
 
   let completedSetsCount = 0;
   let totalSetsCount = 0;

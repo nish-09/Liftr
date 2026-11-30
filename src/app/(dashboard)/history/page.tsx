@@ -1,10 +1,12 @@
 "use client";
 
-import { useState, useMemo, useRef, Fragment } from "react";
+import { useState, useMemo, useRef, useEffect, Fragment } from "react";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { usePlanStore } from "@/stores/usePlanStore";
 import { useDashboardUser } from "@/components/common/UserContext";
+import { hasMoreWorkoutHistory, loadRemainingWorkoutHistory } from "@/lib/sync/hydration";
+import { HistorySkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { formatDuration, cn } from "@/lib/utils";
 import { calculateVolume } from "@/lib/calculations/strength";
 import {
@@ -113,13 +115,19 @@ function recalculateSessionVolume(exercisesList: SessionExerciseItem[]): number 
 }
 
 export default function HistoryPage() {
-  const { userId } = useDashboardUser();
+  const { userId, isHydrated, isHydrating } = useDashboardUser();
   const {
     sessions,
     addCompletedSession,
     deleteHistoricalSession,
     updateHistoricalSession,
   } = useHistoryStore();
+
+  useEffect(() => {
+    if (userId && isHydrated && hasMoreWorkoutHistory(userId)) {
+      void loadRemainingWorkoutHistory(userId);
+    }
+  }, [userId, isHydrated]);
   const { exercises, addExercise } = useExerciseStore();
   const { plans } = usePlanStore();
 
@@ -403,6 +411,10 @@ export default function HistoryPage() {
     };
     reader.readAsText(file);
     e.target.value = "";
+  }
+
+  if (isHydrating && !isHydrated && sessions.length === 0) {
+    return <HistorySkeleton />;
   }
 
   return (

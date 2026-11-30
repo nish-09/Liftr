@@ -22,11 +22,16 @@ import {
   PlanExerciseAddOptions,
 } from "@/components/plans/PlanModals";
 import { PageHeader, PastelCard } from "@/components/ui/DesignSystem";
+import { useDashboardUser } from "@/components/common/UserContext";
+import { useAppNavigation } from "@/components/common/NavigationContext";
+import { PlansSkeleton } from "@/components/skeletons/DashboardSkeletons";
 
 const PHASES = ["Bulking", "Recomp", "Cutting", "Strength", "Custom"];
 
 export default function PlansPage() {
   const router = useRouter();
+  const { isHydrated, isHydrating } = useDashboardUser();
+  const { startNavigation } = useAppNavigation();
   const {
     plans,
     createPlan,
@@ -169,7 +174,12 @@ export default function PlansPage() {
       exercises: sessionExercises,
     });
 
+    startNavigation("/workouts");
     router.push("/workouts");
+  }
+
+  if (isHydrating && !isHydrated && plans.length === 0) {
+    return <PlansSkeleton />;
   }
 
   return (

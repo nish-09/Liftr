@@ -5,6 +5,7 @@ import { usePlanStore } from "@/stores/usePlanStore";
 import { useWorkoutStore } from "@/stores/useWorkoutStore";
 import { usePreferencesStore, DEFAULT_USER_PREFERENCES } from "@/stores/usePreferencesStore";
 import { clearAllOfflineData } from "@/lib/offline/db";
+import { clearHydrationCache } from "@/lib/sync/hydration";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
 
 const OWNER_UID_KEY = "liftr_session_owner_uid";
@@ -38,6 +39,8 @@ export function getActiveClientUserId(): string {
  */
 export function clearAllUserBrowserData(options?: { clearIndexedDB?: boolean }): void {
   if (typeof window === "undefined") return;
+
+  clearHydrationCache();
 
   try {
     useWorkoutStore.setState({

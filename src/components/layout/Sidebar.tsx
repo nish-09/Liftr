@@ -14,9 +14,11 @@ import {
   History,
   Settings,
   X,
+  Loader2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { LiftrLogo } from "@/components/common/LiftrLogo";
+import { useAppNavigation } from "@/components/common/NavigationContext";
 
 const NAV_ITEMS = [
   { name: "Overview", href: "/overview", icon: LayoutDashboard },
@@ -38,6 +40,19 @@ interface SidebarProps {
 
 export default function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
   const pathname = usePathname();
+  const { pendingHref, startNavigation, prefetchRoute } = useAppNavigation();
+  const effectivePath = pendingHref || pathname;
+
+  const handleNavClick = (e: React.MouseEvent, href: string) => {
+    onCloseMobile?.();
+    if (pendingHref === href) {
+      e.preventDefault();
+      return;
+    }
+    if (pathname !== href) {
+      startNavigation(href);
+    }
+  };
 
   const navContent = (
     <div className="flex flex-col h-full">
@@ -45,7 +60,9 @@ export default function Sidebar({ isMobileOpen = false, onCloseMobile }: Sidebar
       <div className="flex items-center justify-between gap-2 mb-5">
         <Link
           href="/overview"
-          onClick={onCloseMobile}
+          onClick={(e) => handleNavClick(e, "/overview")}
+          onMouseEnter={() => prefetchRoute("/overview")}
+          onFocus={() => prefetchRoute("/overview")}
           className="flex-1 flex items-center justify-center px-4 py-2.5 rounded-2xl bg-white border-[1.5px] border-[#142746] shadow-neo-sm hover:shadow-neo transition-all text-center"
         >
           <LiftrLogo
@@ -71,15 +88,21 @@ export default function Sidebar({ isMobileOpen = false, onCloseMobile }: Sidebar
       <nav className="space-y-1 flex-1">
         {NAV_ITEMS.map((item) => {
           const isActive =
-            pathname === item.href ||
-            (item.href !== "/overview" && pathname.startsWith(item.href));
+            effectivePath === item.href ||
+            (item.href !== "/overview" && effectivePath.startsWith(item.href));
+          const isPending = Boolean(
+            pendingHref && pendingHref === item.href && pathname !== item.href
+          );
           const Icon = item.icon;
 
           return (
             <Link
               key={item.href}
               href={item.href}
-              onClick={onCloseMobile}
+              onClick={(e) => handleNavClick(e, item.href)}
+              onMouseEnter={() => prefetchRoute(item.href)}
+              onFocus={() => prefetchRoute(item.href)}
+              aria-current={isActive ? "page" : undefined}
               className={cn(
                 "flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-heading font-bold transition-colors",
                 isActive
@@ -92,7 +115,9 @@ export default function Sidebar({ isMobileOpen = false, onCloseMobile }: Sidebar
                 <span className="truncate">{item.name}</span>
               </div>
 
-              {item.comingSoon ? (
+              {isPending ? (
+                <Loader2 className="w-3.5 h-3.5 text-[#142746] animate-spin shrink-0" />
+              ) : item.comingSoon ? (
                 <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-white/80 text-[#142746] shrink-0">
                   Soon
                 </span>

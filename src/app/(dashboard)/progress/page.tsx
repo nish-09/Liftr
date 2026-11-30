@@ -1,8 +1,11 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
+import { useDashboardUser } from "@/components/common/UserContext";
+import { hasMoreWorkoutHistory, loadRemainingWorkoutHistory } from "@/lib/sync/hydration";
+import { ProgressSkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { calculate1RM } from "@/lib/calculations/strength";
 import MuscleHeatmap from "@/components/analytics/MuscleHeatmap";
 import {
@@ -33,8 +36,15 @@ const TIME_FILTERS = [
 ];
 
 export default function ProgressPage() {
+  const { userId, isHydrated, isHydrating } = useDashboardUser();
   const { sessions, personalRecords } = useHistoryStore();
   const { exercises } = useExerciseStore();
+
+  useEffect(() => {
+    if (userId && isHydrated && hasMoreWorkoutHistory(userId)) {
+      void loadRemainingWorkoutHistory(userId);
+    }
+  }, [userId, isHydrated]);
 
   const [selectedTimeFilter, setSelectedTimeFilter] = useState(30);
   const [selectedExerciseId, setSelectedExerciseId] = useState<string>("");
@@ -137,6 +147,10 @@ export default function ProgressPage() {
       ),
     0
   );
+
+  if (isHydrating && !isHydrated && sessions.length === 0) {
+    return <ProgressSkeleton />;
+  }
 
   return (
     <div className="space-y-6">

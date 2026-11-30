@@ -6,6 +6,7 @@ import { useHistoryStore } from "@/stores/useHistoryStore";
 import { usePlanStore } from "@/stores/usePlanStore";
 import { useBodyStore } from "@/stores/useBodyStore";
 import { useDashboardUser } from "@/components/common/UserContext";
+import { OverviewSkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { calculateBMI } from "@/lib/calculations/strength";
 import { formatDuration } from "@/lib/utils";
 import {
@@ -39,7 +40,7 @@ import {
 } from "recharts";
 
 export default function OverviewPage() {
-  const { displayName } = useDashboardUser();
+  const { displayName, isHydrated, isHydrating } = useDashboardUser();
   const { sessions, personalRecords } = useHistoryStore();
   const { plans } = usePlanStore();
   const { userBodyProfile, weightLogs } = useBodyStore();
@@ -177,7 +178,12 @@ export default function OverviewPage() {
         })()
       : 0;
 
-  if (!mounted) return null;
+  const hasCachedData =
+    sessions.length > 0 || plans.length > 0 || weightLogs.length > 0;
+
+  if (!mounted || (isHydrating && !isHydrated && !hasCachedData)) {
+    return <OverviewSkeleton />;
+  }
 
   return (
     <div className="space-y-6">

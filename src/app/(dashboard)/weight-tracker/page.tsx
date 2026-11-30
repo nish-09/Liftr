@@ -2,6 +2,8 @@
 
 import { useState, useMemo } from "react";
 import { useBodyStore } from "@/stores/useBodyStore";
+import { useDashboardUser } from "@/components/common/UserContext";
+import { BodyMetricsSkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { GoalType, WeightLogItem } from "@/types";
 import { Scale, Plus, Trash2, Target, Edit2 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -37,6 +39,7 @@ const TIME_FILTERS = [
 ];
 
 export default function WeightTrackerPage() {
+  const { isHydrated, isHydrating } = useDashboardUser();
   const {
     userBodyProfile,
     weightLogs,
@@ -189,6 +192,10 @@ export default function WeightTrackerPage() {
     });
 
     setEditingLog(null);
+  }
+
+  if (isHydrating && !isHydrated && weightLogs.length === 0) {
+    return <BodyMetricsSkeleton />;
   }
 
   return (

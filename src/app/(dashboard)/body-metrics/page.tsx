@@ -3,6 +3,8 @@
 import { useState, useMemo } from "react";
 import Link from "next/link";
 import { useBodyStore } from "@/stores/useBodyStore";
+import { useDashboardUser } from "@/components/common/UserContext";
+import { BodyMetricsSkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { calculateBMI } from "@/lib/calculations/strength";
 import { BodyMeasurementItem, MeasurementUnit } from "@/types";
 import {
@@ -37,6 +39,7 @@ const MEASUREMENT_TYPES: { label: string; value: BodyMeasurementItem["measuremen
 ];
 
 export default function BodyMetricsPage() {
+  const { isHydrated, isHydrating } = useDashboardUser();
   const {
     userBodyProfile,
     weightLogs,
@@ -128,6 +131,15 @@ export default function BodyMetricsPage() {
   const scalePercent = hasBMIData
     ? Math.max(0, Math.min(100, ((bmi - minBMIScale) / (maxBMIScale - minBMIScale)) * 100))
     : null;
+
+  if (
+    isHydrating &&
+    !isHydrated &&
+    weightLogs.length === 0 &&
+    bodyMeasurements.length === 0
+  ) {
+    return <BodyMetricsSkeleton />;
+  }
 
   return (
     <>
