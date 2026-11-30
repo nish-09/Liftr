@@ -290,7 +290,25 @@ export function getExerciseMuscleContributions(
     return results;
   }
 
-  if (name.includes("crunch") || name.includes("leg raise") || name.includes("plank")) {
+  if (name.includes("woodchop")) {
+    results.push({ muscleId: "obliques", factor: 1.0 });
+    results.push({ muscleId: "abs", factor: 0.5 });
+    return results;
+  }
+
+  if (name.includes("shrug")) {
+    results.push({ muscleId: "upper_back", factor: 1.0 });
+    results.push({ muscleId: "forearms", factor: 0.4 });
+    return results;
+  }
+
+  if (name.includes("pullover")) {
+    results.push({ muscleId: "lats", factor: 1.0 });
+    results.push({ muscleId: "triceps", factor: 0.3 });
+    return results;
+  }
+
+  if (name.includes("crunch") || name.includes("leg raise") || name.includes("plank") || name.includes("in and outs")) {
     results.push({ muscleId: "abs", factor: 1.0 });
     results.push({ muscleId: "obliques", factor: 0.5 });
     return results;
