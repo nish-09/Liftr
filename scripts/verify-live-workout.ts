@@ -3,6 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import postgres from "postgres";
 import { loadAndAssertLocalTestEnv, assertSafeLocalTestEmail } from "./lib/testEnvGuard";
 import { computeSessionElapsedMs, computeRestRemainingMs, RestTimerState } from "../src/stores/useWorkoutStore";
+import { resolveActiveWorkoutRecovery } from "../src/lib/sync/workoutRecovery";
 import { resolveExerciseConfig } from "../src/lib/config/exerciseConfig";
 import {
   buildInitialExerciseSets,
@@ -381,6 +382,102 @@ async function runTests() {
     [12, 10, 8]
   );
   console.log("PASS: Descending rep progression, exclusions, & cross-plan matching tests passed!");
+
+  console.log("\n=== 3.5. MULTI-SOURCE RECOVERY & CLOCK SKEW TESTS ===");
+  // Clock skew backward: `now < currentSegmentStartedAt` must never return negative elapsed time
+  assert.equal(Math.floor(computeSessionElapsedMs(activeSess, t0 - 60_000) / 1000), 0);
+
+  const recSessBase: WorkoutSessionItem = {
+    id: "sess-rec-1",
+    userId: "user-A",
+    name: "Recovery Workout",
+    startedAt: new Date(t0).toISOString(),
+    durationSeconds: 0,
+    accumulatedElapsedMs: 60_000,
+    currentSegmentStartedAt: t0 + 60_000,
+    updatedAt: t0 + 100_000,
+    lastSyncedAt: t0 + 80_000,
+    status: "active",
+    totalVolume: 0,
+    exercises: [],
+  };
+
+  // Foreign user session must be rejected
+  const foreignRes = resolveActiveWorkoutRecovery({
+    authenticatedUserId: "user-B",
+    localIndexedDbSession: recSessBase,
+    zustandSession: null,
+    cloudActiveSession: null,
+    cloudCompletedIds: new Set(),
+    cloudDiscardedIds: new Set(),
+  });
+  assert.equal(foreignRes.session, null);
+  assert.equal(foreignRes.shouldClearLocal, true);
+
+  // Completed on another device -> do not resurrect
+  const completedElsewhere = resolveActiveWorkoutRecovery({
+    authenticatedUserId: "user-A",
+    localIndexedDbSession: recSessBase,
+    zustandSession: null,
+    cloudActiveSession: null,
+    cloudCompletedIds: new Set(["sess-rec-1"]),
+    cloudDiscardedIds: new Set(),
+  });
+  assert.equal(completedElsewhere.session, null);
+  assert.equal(completedElsewhere.shouldClearLocal, true);
+
+  // Discarded on another device -> do not resurrect
+  const discardedElsewhere = resolveActiveWorkoutRecovery({
+    authenticatedUserId: "user-A",
+    localIndexedDbSession: recSessBase,
+    zustandSession: null,
+    cloudActiveSession: null,
+    cloudCompletedIds: new Set(),
+    cloudDiscardedIds: new Set(["sess-rec-1"]),
+  });
+  assert.equal(discardedElsewhere.session, null);
+  assert.equal(discardedElsewhere.shouldClearLocal, true);
+
+  // Local has newer unsynchronized edits -> local wins & flags cloud sync
+  const cloudOlder: WorkoutSessionItem = { ...recSessBase, updatedAt: t0 + 80_000 };
+  const localNewerRes = resolveActiveWorkoutRecovery({
+    authenticatedUserId: "user-A",
+    localIndexedDbSession: recSessBase, // updatedAt t0 + 100_000 > lastSyncedAt t0 + 80_000
+    zustandSession: null,
+    cloudActiveSession: cloudOlder,
+    cloudCompletedIds: new Set(),
+    cloudDiscardedIds: new Set(),
+  });
+  assert.equal(localNewerRes.source, "local");
+  assert.equal(localNewerRes.shouldSyncToCloud, true);
+
+  // Cloud is newer (continued on another device) -> cloud wins
+  const cloudNewer: WorkoutSessionItem = { ...recSessBase, updatedAt: t0 + 200_000, status: "paused", isPaused: true };
+  const cloudNewerRes = resolveActiveWorkoutRecovery({
+    authenticatedUserId: "user-A",
+    localIndexedDbSession: recSessBase,
+    zustandSession: null,
+    cloudActiveSession: cloudNewer,
+    cloudCompletedIds: new Set(),
+    cloudDiscardedIds: new Set(),
+  });
+  assert.equal(cloudNewerRes.source, "cloud");
+  assert.equal(cloudNewerRes.session?.status, "paused");
+  assert.equal(cloudNewerRes.shouldSyncToCloud, false);
+
+  // Offline only (local exists, cloud null) -> recovers local & queues sync
+  const offlineOnlyRes = resolveActiveWorkoutRecovery({
+    authenticatedUserId: "user-A",
+    localIndexedDbSession: recSessBase,
+    zustandSession: null,
+    cloudActiveSession: null,
+    cloudCompletedIds: new Set(),
+    cloudDiscardedIds: new Set(),
+  });
+  assert.equal(offlineOnlyRes.source, "local");
+  assert.equal(offlineOnlyRes.session?.id, "sess-rec-1");
+  assert.equal(offlineOnlyRes.shouldSyncToCloud, true);
+  console.log("PASS: Multi-source recovery, ownership isolation, and clock-skew tests passed!");
 
   if (UNIT_ONLY) {
     console.log("\n=== LIVE WORKOUT UNIT TESTS PASSED (--unit-only; DB tests skipped) ===");

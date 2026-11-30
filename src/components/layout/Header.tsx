@@ -5,6 +5,9 @@ import { usePathname } from "next/navigation";
 import { Menu, PanelRightOpen, LogOut } from "lucide-react";
 import { signOut } from "@/lib/auth/actions";
 import { clearAllUserBrowserData } from "@/lib/offline/sessionIsolation";
+import { useWorkoutStore } from "@/stores/useWorkoutStore";
+import { saveActiveWorkoutOffline } from "@/lib/offline/db";
+import { syncWorkoutSessionToSupabase } from "@/lib/sync/supabaseSync";
 import ActiveWorkoutPill from "@/components/workout/ActiveWorkoutPill";
 import { LiftrMark } from "@/components/common/LiftrLogo";
 
@@ -94,7 +97,25 @@ export default function Header({
             </span>
           </Link>
 
-          <form action={signOut} onSubmit={() => clearAllUserBrowserData()}>
+          <form
+            action={signOut}
+            onSubmit={(e) => {
+              const activeSess = useWorkoutStore.getState().activeSession;
+              if (activeSess) {
+                const proceed = confirm(
+                  "You currently have an active workout in progress. Your progress will remain safely saved for this account and restored when you sign back in. Sign out now?"
+                );
+                if (!proceed) {
+                  e.preventDefault();
+                  return;
+                }
+                void saveActiveWorkoutOffline(activeSess);
+                void syncWorkoutSessionToSupabase(activeSess);
+              }
+              // Clear in-memory Zustand + localStorage for isolation, preserving user-scoped IndexedDB offline data
+              clearAllUserBrowserData();
+            }}
+          >
             <button
               type="submit"
               title="Sign Out"

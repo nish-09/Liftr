@@ -25,6 +25,10 @@ const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBPDatabase<LiftrDB>> | null = null;
 
+function getActiveWorkoutKey(userId: string): string {
+  return `active_${userId}`;
+}
+
 export function getDB() {
   if (typeof window === "undefined") return null;
 
@@ -45,43 +49,81 @@ export function getDB() {
 }
 
 /**
- * Persists active workout locally to IndexedDB bound to its owner userId.
+ * Persists active workout locally to IndexedDB keyed strictly by owner userId.
  */
 export async function saveActiveWorkoutOffline(session: WorkoutSessionItem): Promise<void> {
   if (!session.userId) return;
-  const db = await getDB();
-  if (!db) return;
-  await db.put("active_workout", session, "current");
+  try {
+    const db = await getDB();
+    if (!db) return;
+    const now = Date.now();
+    const record: WorkoutSessionItem = {
+      ...session,
+      lastPersistedAt: now,
+      updatedAt: session.updatedAt ?? now,
+    };
+    await db.put("active_workout", record, getActiveWorkoutKey(session.userId));
+  } catch {
+    // Ignore IndexedDB quota/private-mode errors gracefully
+  }
 }
 
 /**
- * Loads active workout from IndexedDB only if it belongs to expectedUserId.
+ * Loads active workout from IndexedDB strictly for expectedUserId.
+ * Supports migrating legacy `"current"` key if it matches expectedUserId.
  */
 export async function loadActiveWorkoutOffline(
   expectedUserId: string
 ): Promise<WorkoutSessionItem | undefined> {
   if (!expectedUserId) return undefined;
-  const db = await getDB();
-  if (!db) return undefined;
-  const session = await db.get("active_workout", "current");
-  if (session && session.userId !== expectedUserId) {
-    await db.delete("active_workout", "current");
+  try {
+    const db = await getDB();
+    if (!db) return undefined;
+
+    const scoped = await db.get("active_workout", getActiveWorkoutKey(expectedUserId));
+    if (scoped) {
+      if (scoped.userId !== expectedUserId) {
+        await db.delete("active_workout", getActiveWorkoutKey(expectedUserId));
+        return undefined;
+      }
+      return scoped;
+    }
+
+    // Legacy key cleanup/migration guard
+    const legacy = await db.get("active_workout", "current");
+    if (legacy) {
+      await db.delete("active_workout", "current");
+      if (legacy.userId === expectedUserId) {
+        await db.put("active_workout", legacy, getActiveWorkoutKey(expectedUserId));
+        return legacy;
+      }
+    }
+
+    return undefined;
+  } catch {
     return undefined;
   }
-  return session;
 }
 
 /**
- * Clears active workout from IndexedDB upon finish.
+ * Clears active workout from IndexedDB upon completion or explicit discard.
  */
-export async function clearActiveWorkoutOffline(): Promise<void> {
-  const db = await getDB();
-  if (!db) return;
-  await db.delete("active_workout", "current");
+export async function clearActiveWorkoutOffline(userId?: string): Promise<void> {
+  try {
+    const db = await getDB();
+    if (!db) return;
+    if (userId) {
+      await db.delete("active_workout", getActiveWorkoutKey(userId));
+    }
+    await db.delete("active_workout", "current");
+  } catch {
+    // Ignore IndexedDB cleanup errors
+  }
 }
 
 /**
  * Enqueues a sync operation tagged with owner userId and idempotency key.
+ * Deduplicates identical idempotencyKey entries so the queue always holds the latest payload.
  */
 export async function queueSyncOperation(operation: {
   userId: string;
@@ -91,14 +133,27 @@ export async function queueSyncOperation(operation: {
   idempotencyKey: string;
 }): Promise<void> {
   if (!operation.userId) return;
-  const db = await getDB();
-  if (!db) return;
-  const id = crypto.randomUUID();
-  await db.put("sync_queue", {
-    id,
-    ...operation,
-    createdAt: new Date().toISOString(),
-  });
+  try {
+    const db = await getDB();
+    if (!db) return;
+
+    // Replace any existing queued item with the same userId + idempotencyKey
+    const existing = await db.getAll("sync_queue");
+    const dup = existing.find(
+      (item) =>
+        item.userId === operation.userId &&
+        item.idempotencyKey === operation.idempotencyKey
+    );
+
+    const id = dup ? dup.id : crypto.randomUUID();
+    await db.put("sync_queue", {
+      id,
+      ...operation,
+      createdAt: new Date().toISOString(),
+    });
+  } catch {
+    // Ignore IndexedDB write errors
+  }
 }
 
 /**
@@ -132,7 +187,7 @@ export async function removeSyncOperation(id: string): Promise<void> {
 }
 
 /**
- * Clears all offline IndexedDB stores (used on sign-out or user switch).
+ * Clears all offline IndexedDB stores (only when explicitly requested).
  */
 export async function clearAllOfflineData(): Promise<void> {
   try {

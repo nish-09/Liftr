@@ -99,6 +99,9 @@ export interface WorkoutSessionItem {
   currentSegmentStartedAt?: number | null;
   pausedAt?: number | null;
   isPaused?: boolean;
+  updatedAt?: number;
+  lastPersistedAt?: number;
+  lastSyncedAt?: number | null;
   status: SessionStatus;
   notes?: string | null;
   totalVolume: number;

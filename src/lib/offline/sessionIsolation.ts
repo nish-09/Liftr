@@ -31,9 +31,12 @@ export function getActiveClientUserId(): string {
 }
 
 /**
- * Purges all in-memory Zustand state, localStorage caches, and IndexedDB stores.
+ * Purges in-memory Zustand state and localStorage caches on logout/account switch.
+ * IndexedDB records are strictly partitioned by `userId` (`active_${userId}` & `sync_queue.userId`),
+ * so unfinished offline workouts and unsynchronized items are safely preserved for the owning user
+ * unless `clearIndexedDB: true` is explicitly passed.
  */
-export function clearAllUserBrowserData(): void {
+export function clearAllUserBrowserData(options?: { clearIndexedDB?: boolean }): void {
   if (typeof window === "undefined") return;
 
   try {
@@ -88,7 +91,9 @@ export function clearAllUserBrowserData(): void {
     // Ignore storage access errors
   }
 
-  void clearAllOfflineData();
+  if (options?.clearIndexedDB) {
+    void clearAllOfflineData();
+  }
 }
 
 /**

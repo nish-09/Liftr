@@ -157,6 +157,10 @@ export async function syncWorkoutSessionToSupabase(session: WorkoutSessionItem):
   }
 
   // 1. Upsert workout_session (idempotent by primary key `id`)
+  const updatedIso = session.updatedAt
+    ? new Date(session.updatedAt).toISOString()
+    : new Date().toISOString();
+
   const { error: sessError } = await supabase.from("workout_sessions").upsert(
     {
       id: sessionId,
@@ -176,7 +180,7 @@ export async function syncWorkoutSessionToSupabase(session: WorkoutSessionItem):
       notes: session.notes || null,
       total_volume: session.totalVolume || 0,
       idempotency_key: session.idempotencyKey || `sess_${sessionId}`,
-      updated_at: new Date().toISOString(),
+      updated_at: updatedIso,
     },
     { onConflict: "id" }
   );
@@ -256,6 +260,29 @@ export async function deleteWorkoutSessionFromSupabase(sessionId: string): Promi
   const supabase = createClient();
   const id = ensureUUID(sessionId);
   await supabase.from("workout_sessions").delete().eq("id", id);
+}
+
+/**
+ * Marks an active workout session as `discarded` in Supabase so stale offline caches
+ * on other devices recognize the cancellation instead of resurrecting it.
+ */
+export async function discardActiveSessionInSupabase(sessionId: string): Promise<void> {
+  const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return;
+  const id = ensureUUID(sessionId);
+  await supabase
+    .from("workout_sessions")
+    .update({
+      status: "discarded",
+      is_paused: false,
+      current_segment_started_at: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", id)
+    .eq("user_id", user.id);
 }
 
 export async function deleteSessionExerciseFromSupabase(sessionExerciseId: string): Promise<void> {

@@ -6,8 +6,13 @@ import { useBodyStore } from "@/stores/useBodyStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
-import { flushOfflineSyncQueue } from "@/lib/sync/supabaseSync";
-import { loadActiveWorkoutOffline, saveActiveWorkoutOffline } from "@/lib/offline/db";
+import { flushOfflineSyncQueue, syncWorkoutSessionToSupabase } from "@/lib/sync/supabaseSync";
+import {
+  clearActiveWorkoutOffline,
+  loadActiveWorkoutOffline,
+  saveActiveWorkoutOffline,
+} from "@/lib/offline/db";
+import { resolveActiveWorkoutRecovery } from "@/lib/sync/workoutRecovery";
 import {
   WorkoutPlanItem,
   WorkoutSessionItem,
@@ -28,12 +33,50 @@ interface HydrationResult {
   error?: string;
 }
 
+const inFlightHydrationByUser = new Map<string, Promise<HydrationResult>>();
+
 /**
  * Fetches all user data from Supabase PostgreSQL and hydrates the local Zustand stores.
- * Flushes any queued offline operations first when online.
+ * Always restores offline IndexedDB workout state immediately if offline or network fails.
+ * Deduplicates concurrent calls per userId to prevent duplicate recovery races.
  */
 export async function hydrateAllUserData(userId: string): Promise<HydrationResult> {
   if (!userId) return { success: false, error: "No userId provided" };
+
+  const existing = inFlightHydrationByUser.get(userId);
+  if (existing) return existing;
+
+  const task = performHydration(userId).finally(() => {
+    inFlightHydrationByUser.delete(userId);
+  });
+  inFlightHydrationByUser.set(userId, task);
+  return task;
+}
+
+async function performHydration(userId: string): Promise<HydrationResult> {
+  // Always inspect IndexedDB first so offline / suspended workouts restore immediately
+  const offlineSaved = await loadActiveWorkoutOffline(userId);
+  const currentLocalActive = useWorkoutStore.getState().activeSession;
+
+  const preRecovery = resolveActiveWorkoutRecovery({
+    authenticatedUserId: userId,
+    localIndexedDbSession: offlineSaved ?? null,
+    zustandSession: currentLocalActive,
+    cloudActiveSession: null,
+    cloudCompletedIds: new Set(),
+    cloudDiscardedIds: new Set(),
+  });
+  if (preRecovery.session) {
+    useWorkoutStore.setState({
+      activeSession: preRecovery.session,
+      elapsedSeconds: Math.floor(computeSessionElapsedMs(preRecovery.session) / 1000),
+    });
+  }
+
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    useWorkoutStore.getState().setSyncStatus("offline");
+    return { success: true };
+  }
 
   try {
     // 0. Flush any pending offline queue items before fetching fresh cloud state
@@ -110,6 +153,7 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
           notes,
           total_volume,
           idempotency_key,
+          updated_at,
           session_exercises (
             id,
             exercise_id,
@@ -402,6 +446,7 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
             pausedAt:
               s.paused_at !== null && s.paused_at !== undefined ? Number(s.paused_at) : null,
             isPaused,
+            updatedAt: s.updated_at ? new Date(String(s.updated_at)).getTime() : undefined,
             status: resolvedStatus,
             notes: (s.notes as string) || null,
             totalVolume: Number(s.total_volume) || 0,
@@ -412,31 +457,40 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
       );
 
       const completedHistory = parsedSessions.filter((s) => s.status === "completed");
+      const cloudCompletedIds = new Set(completedHistory.map((s) => s.id));
+      const cloudDiscardedIds = new Set(
+        parsedSessions.filter((s) => s.status === "discarded").map((s) => s.id)
+      );
       useHistoryStore.setState((state) => ({ ...state, sessions: completedHistory }));
 
-      // Restore active/paused workout if present in local IndexedDB or cloud
-      const currentLocalActive = useWorkoutStore.getState().activeSession;
-      const offlineSaved = await loadActiveWorkoutOffline(userId);
-      const cloudActive = parsedSessions.find(
-        (s) => s.status === "active" || s.status === "paused"
-      );
+      // Reconcile local IndexedDB + Zustand + Supabase Cloud active workout deterministically
+      const latestOffline = await loadActiveWorkoutOffline(userId);
+      const latestZustand = useWorkoutStore.getState().activeSession;
+      const cloudActive =
+        parsedSessions.find((s) => s.status === "active" || s.status === "paused") || null;
 
-      if (!currentLocalActive) {
-        const restored = offlineSaved || cloudActive || null;
-        if (restored && !completedHistory.some((c) => c.id === restored.id)) {
-          useWorkoutStore.setState({
-            activeSession: restored,
-            elapsedSeconds: Math.floor(computeSessionElapsedMs(restored) / 1000),
-          });
-          void saveActiveWorkoutOffline(restored);
-        }
-      } else if (completedHistory.some((c) => c.id === currentLocalActive.id)) {
+      const decision = resolveActiveWorkoutRecovery({
+        authenticatedUserId: userId,
+        localIndexedDbSession: latestOffline ?? null,
+        zustandSession: latestZustand,
+        cloudActiveSession: cloudActive,
+        cloudCompletedIds,
+        cloudDiscardedIds,
+      });
+
+      if (decision.shouldClearLocal) {
         useWorkoutStore.setState({ activeSession: null, elapsedSeconds: 0 });
-      } else {
-        // Recompute elapsed time immediately on refresh
+        void clearActiveWorkoutOffline(userId);
+      } else if (decision.session) {
         useWorkoutStore.setState({
-          elapsedSeconds: Math.floor(computeSessionElapsedMs(currentLocalActive) / 1000),
+          activeSession: decision.session,
+          elapsedSeconds: Math.floor(computeSessionElapsedMs(decision.session) / 1000),
+          syncStatus: decision.shouldSyncToCloud ? "pending" : "synced",
         });
+        void saveActiveWorkoutOffline(decision.session);
+        if (decision.shouldSyncToCloud) {
+          void syncWorkoutSessionToSupabase(decision.session);
+        }
       }
     }
 

@@ -19,7 +19,7 @@ import { useHistoryStore } from "@/stores/useHistoryStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
 import {
   syncWorkoutSessionToSupabase,
-  deleteWorkoutSessionFromSupabase,
+  discardActiveSessionInSupabase,
   deleteSessionExerciseFromSupabase,
   deleteSetLogFromSupabase,
 } from "@/lib/sync/supabaseSync";
@@ -44,22 +44,33 @@ export function computeSessionElapsedMs(
   now: number = Date.now()
 ): number {
   if (!session) return 0;
-  const base = Math.max(0, session.accumulatedElapsedMs ?? 0);
+  const safeNow = Number.isFinite(now) ? now : Date.now();
+  const base =
+    typeof session.accumulatedElapsedMs === "number" &&
+    Number.isFinite(session.accumulatedElapsedMs)
+      ? Math.max(0, session.accumulatedElapsedMs)
+      : 0;
 
   if (session.status === "paused" || session.isPaused) {
     return base;
   }
 
   if (session.status === "completed" || session.status === "discarded") {
-    return base > 0 ? base : (session.durationSeconds || 0) * 1000;
+    return base > 0 ? base : Math.max(0, (session.durationSeconds || 0) * 1000);
   }
 
-  // Active segment
-  const segmentStart =
-    session.currentSegmentStartedAt ??
-    (session.startedAt ? new Date(session.startedAt).getTime() : now);
+  // Active segment (guard against backward device clock skew)
+  const parsedStart = session.startedAt ? new Date(session.startedAt).getTime() : safeNow;
+  const rawSegmentStart =
+    typeof session.currentSegmentStartedAt === "number" &&
+    Number.isFinite(session.currentSegmentStartedAt)
+      ? session.currentSegmentStartedAt
+      : Number.isFinite(parsedStart)
+      ? parsedStart
+      : safeNow;
 
-  return Math.max(0, base + Math.max(0, now - segmentStart));
+  const deltaMs = safeNow >= rawSegmentStart ? safeNow - rawSegmentStart : 0;
+  return Math.max(0, base + deltaMs);
 }
 
 /**
@@ -178,10 +189,26 @@ const EMPTY_REST_TIMER: RestTimerState = {
   notifiedForEndsAt: null,
 };
 
-function persistActiveLocallyAndCloud(session: WorkoutSessionItem, setSyncStatus: (s: WorkoutStore["syncStatus"]) => void) {
+function persistActiveLocallyAndCloud(
+  session: WorkoutSessionItem,
+  setSyncStatus: (s: WorkoutStore["syncStatus"]) => void
+) {
   void saveActiveWorkoutOffline(session);
   syncWorkoutSessionToSupabase(session)
-    .then((ok) => setSyncStatus(ok ? "synced" : "offline"))
+    .then((ok) => {
+      setSyncStatus(ok ? "synced" : "offline");
+      if (ok) {
+        const current = useWorkoutStore.getState().activeSession;
+        if (current && current.id === session.id) {
+          const stamped: WorkoutSessionItem = {
+            ...current,
+            lastSyncedAt: Date.now(),
+          };
+          useWorkoutStore.setState({ activeSession: stamped });
+          void saveActiveWorkoutOffline(stamped);
+        }
+      }
+    })
     .catch(() => setSyncStatus("offline"));
 }
 
@@ -209,6 +236,9 @@ export const useWorkoutStore = create<WorkoutStore>()(
           currentSegmentStartedAt: now,
           pausedAt: null,
           isPaused: false,
+          updatedAt: now,
+          lastPersistedAt: now,
+          lastSyncedAt: null,
           status: "active",
           notes: sessionData.notes || "",
           totalVolume: 0,
@@ -240,6 +270,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
           accumulatedElapsedMs: accumulatedMs,
           currentSegmentStartedAt: null,
           pausedAt: now,
+          updatedAt: now,
           durationSeconds: seconds,
         };
 
@@ -263,6 +294,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
           isPaused: false,
           currentSegmentStartedAt: now,
           pausedAt: null,
+          updatedAt: now,
         };
 
         set({
@@ -276,7 +308,11 @@ export const useWorkoutStore = create<WorkoutStore>()(
       updateSessionMeta: (updates) => {
         const { activeSession } = get();
         if (!activeSession) return;
-        const nextSession: WorkoutSessionItem = { ...activeSession, ...updates };
+        const nextSession: WorkoutSessionItem = {
+          ...activeSession,
+          ...updates,
+          updatedAt: Date.now(),
+        };
         set({
           activeSession: nextSession,
           syncStatus: "pending",
@@ -305,6 +341,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
           currentSegmentStartedAt: null,
           pausedAt: null,
           isPaused: false,
+          updatedAt: now,
           status: "completed",
           totalVolume: totalVol,
         };
@@ -316,7 +353,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
           restTimer: EMPTY_REST_TIMER,
         });
 
-        void clearActiveWorkoutOffline();
+        void clearActiveWorkoutOffline(activeSession.userId);
         syncWorkoutSessionToSupabase(completedSession).catch((err) =>
           console.error("Failed to sync completed workout to Supabase:", err)
         );
@@ -333,9 +370,9 @@ export const useWorkoutStore = create<WorkoutStore>()(
           restTimer: EMPTY_REST_TIMER,
         });
 
-        void clearActiveWorkoutOffline();
+        void clearActiveWorkoutOffline(activeSession?.userId);
         if (activeSession?.id) {
-          deleteWorkoutSessionFromSupabase(activeSession.id).catch(() => {});
+          discardActiveSessionInSupabase(activeSession.id).catch(() => {});
         }
       },
 
@@ -451,6 +488,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
         const updatedSession: WorkoutSessionItem = {
           ...activeSession,
           exercises: [...activeSession.exercises, newExercise],
+          updatedAt: Date.now(),
         };
 
         set({
@@ -470,6 +508,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
           exercises: activeSession.exercises
             .filter((ex) => ex.id !== sessionExerciseId)
             .map((ex, i) => ({ ...ex, orderInSession: i + 1 })),
+          updatedAt: Date.now(),
         };
 
         set({
@@ -579,6 +618,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
         const updatedSession: WorkoutSessionItem = {
           ...activeSession,
           exercises: updatedExercises,
+          updatedAt: Date.now(),
         };
 
         set({
@@ -609,6 +649,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
         const updatedSession: WorkoutSessionItem = {
           ...activeSession,
           exercises: updatedExercises,
+          updatedAt: Date.now(),
         };
 
         set({
@@ -635,6 +676,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
         const updatedSession: WorkoutSessionItem = {
           ...activeSession,
           exercises: updatedExercises,
+          updatedAt: Date.now(),
         };
 
         set({
@@ -688,6 +730,7 @@ export const useWorkoutStore = create<WorkoutStore>()(
         const updatedSession: WorkoutSessionItem = {
           ...activeSession,
           exercises: updatedExercises,
+          updatedAt: Date.now(),
         };
 
         set({
