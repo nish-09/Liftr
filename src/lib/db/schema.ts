@@ -161,6 +161,7 @@ export const exercises = pgTable("exercises", {
   targetMusclePart: text("target_muscle_part"),
   secondaryMuscleGroups: jsonb("secondary_muscle_groups").$type<string[]>().default([]).notNull(),
   equipment: equipmentEnum("equipment").notNull(),
+  loadingType: text("loading_type"),
   weightUnit: weightUnitEnum("weight_unit").default("kg").notNull(),
   defaultRestDuration: integer("default_rest_duration"),
   progressionIncrement: numeric("progression_increment", { precision: 5, scale: 2 }),

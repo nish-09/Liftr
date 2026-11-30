@@ -3,8 +3,8 @@
 import { useState, useMemo } from "react";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
-import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
-import { MuscleGroup, Equipment, Exercise } from "@/types";
+import { resolveExerciseConfig, resolveExerciseLoadingType, getLoadingTypeLabel } from "@/lib/config/exerciseConfig";
+import { MuscleGroup, Equipment, Exercise, ExerciseLoadingType } from "@/types";
 import { TARGET_MUSCLE_PARTS_BY_GROUP } from "@/lib/constants/defaultExercises";
 import {
   Search,
@@ -69,6 +69,7 @@ export default function ExerciseLibraryPage() {
   const [formMuscle, setFormMuscle] = useState<MuscleGroup>("chest");
   const [formTargetPart, setFormTargetPart] = useState("");
   const [formEquipment, setFormEquipment] = useState<Equipment>("barbell");
+  const [formLoadingType, setFormLoadingType] = useState<ExerciseLoadingType>("weighted");
   const [formRest, setFormRest] = useState<string>("");
   const [formIncrement, setFormIncrement] = useState<string>("");
   const [formMinReps, setFormMinReps] = useState<string>("");
@@ -99,6 +100,7 @@ export default function ExerciseLibraryPage() {
     setFormMuscle("chest");
     setFormTargetPart("");
     setFormEquipment("barbell");
+    setFormLoadingType("weighted");
     setFormRest("");
     setFormIncrement("");
     setFormMinReps("");
@@ -113,6 +115,7 @@ export default function ExerciseLibraryPage() {
     setFormMuscle(ex.primaryMuscleGroup);
     setFormTargetPart(ex.targetMusclePart || "");
     setFormEquipment(ex.equipment);
+    setFormLoadingType(resolveExerciseLoadingType(ex));
     setFormRest(
       ex.defaultRestDuration !== null && ex.defaultRestDuration !== undefined
         ? String(ex.defaultRestDuration)
@@ -152,6 +155,7 @@ export default function ExerciseLibraryPage() {
         primaryMuscleGroup: formMuscle,
         targetMusclePart: formTargetPart.trim() || null,
         equipment: formEquipment,
+        loadingType: formLoadingType,
         defaultRestDuration: parsedRest,
         progressionIncrement: parsedInc,
         defaultMinReps: parsedMin,
@@ -165,6 +169,7 @@ export default function ExerciseLibraryPage() {
         targetMusclePart: formTargetPart.trim() || null,
         secondaryMuscleGroups: [],
         equipment: formEquipment,
+        loadingType: formLoadingType,
         weightUnit: "kg",
         defaultRestDuration: parsedRest,
         progressionIncrement: parsedInc,
@@ -315,6 +320,14 @@ export default function ExerciseLibraryPage() {
                       {exercise.primaryMuscleGroup.replace("_", " ")} ·{" "}
                       {exercise.equipment.replace("_", " ")}
                     </span>
+                    {(() => {
+                      const lt = resolveExerciseLoadingType(exercise);
+                      return lt !== "weighted" ? (
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#BDF7B6] border border-[#142746] text-[#142746] shrink-0">
+                          {getLoadingTypeLabel(lt)}
+                        </span>
+                      ) : null;
+                    })()}
                     {!exercise.isSystem && (
                       <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#F2FA91] border border-[#142746] text-[#142746] shrink-0">
                         Custom
@@ -437,7 +450,7 @@ export default function ExerciseLibraryPage() {
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-bold text-[#142746] mb-1.5">
                   Primary Muscle *
@@ -461,7 +474,13 @@ export default function ExerciseLibraryPage() {
                 </label>
                 <select
                   value={formEquipment}
-                  onChange={(e) => setFormEquipment(e.target.value as Equipment)}
+                  onChange={(e) => {
+                    const eq = e.target.value as Equipment;
+                    setFormEquipment(eq);
+                    if (!editingExercise) {
+                      setFormLoadingType(eq === "bodyweight" ? "bodyweight" : "weighted");
+                    }
+                  }}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-xs font-bold cursor-pointer focus:outline-none"
                 >
                   {EQUIPMENT_OPTIONS.filter((eq) => eq.value !== "all").map((eq) => (
@@ -469,6 +488,22 @@ export default function ExerciseLibraryPage() {
                       {eq.label}
                     </option>
                   ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#142746] mb-1.5">
+                  Loading Type *
+                </label>
+                <select
+                  value={formLoadingType}
+                  onChange={(e) => setFormLoadingType(e.target.value as ExerciseLoadingType)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-xs font-bold cursor-pointer focus:outline-none"
+                >
+                  <option value="weighted">Weighted (Load × Reps)</option>
+                  <option value="bodyweight">Bodyweight (Reps Only)</option>
+                  <option value="weighted_bodyweight">Weighted Bodyweight</option>
+                  <option value="assisted">Assisted (-kg Assistance)</option>
                 </select>
               </div>
             </div>

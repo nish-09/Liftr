@@ -7,7 +7,7 @@ import {
 } from "@/lib/offline/db";
 import type { WorkoutSessionItem, SessionExerciseItem, SetLogItem, SetType } from "@/types";
 import { calculateVolume } from "@/lib/calculations/strength";
-import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
+import { resolveExerciseConfig, validateSetCompletion } from "@/lib/config/exerciseConfig";
 import {
   buildInitialExerciseSets,
   calculateProgression,
@@ -166,7 +166,10 @@ interface WorkoutStore {
   addSetToExercise: (sessionExerciseId: string, setType?: SetType) => void;
   deleteSetFromExercise: (sessionExerciseId: string, setId: string) => void;
   updateSet: (sessionExerciseId: string, setId: string, updates: Partial<SetLogItem>) => void;
-  toggleSetCompleted: (sessionExerciseId: string, setId: string) => void;
+  toggleSetCompleted: (
+    sessionExerciseId: string,
+    setId: string
+  ) => { ok: boolean; error?: string };
 
   // Rest Timer Actions
   startRestTimer: (seconds: number, exerciseName?: string, setNumber?: number) => void;
@@ -461,9 +464,13 @@ export const useWorkoutStore = create<WorkoutStore>()(
           sessionExerciseId,
           sessionId: activeSession.id,
           exerciseId,
+          loadingType: resolved.loadingType,
           workingSetCount: defaultSets,
           workingSetType: "normal",
-          defaultWeight: previousWorkingSets[0]?.weight ?? 0,
+          defaultWeight:
+            resolved.loadingType === "bodyweight"
+              ? 0
+              : previousWorkingSets[0]?.weight ?? 0,
           minReps: resolved.minReps,
           maxReps: resolved.maxReps,
           increment: resolved.progressionIncrement,
@@ -538,11 +545,12 @@ export const useWorkoutStore = create<WorkoutStore>()(
             preferences,
           });
 
+          const isBodyweightOnly = resolved.loadingType === "bodyweight";
           const lastSet = ex.sets[ex.sets.length - 1];
           const workingSetsSoFar = ex.sets.filter((s) => isWorkingSetType(s.setType));
           const nextWorkingIndex = workingSetsSoFar.length; // 0-based
 
-          let targetWeight = lastSet ? lastSet.weight : 0;
+          let targetWeight = isBodyweightOnly ? 0 : lastSet ? lastSet.weight : 0;
           let targetReps = resolved.minReps;
           let previousWeight: number | null = null;
           let previousReps: number | null = null;
@@ -568,25 +576,31 @@ export const useWorkoutStore = create<WorkoutStore>()(
               minReps: resolved.minReps,
               maxReps: resolved.maxReps,
               increment: resolved.progressionIncrement,
-              previousWeight: matchedPrev?.weight ?? targetWeight,
+              loadingType: resolved.loadingType,
+              previousWeight: isBodyweightOnly ? 0 : matchedPrev?.weight ?? targetWeight,
               previousReps: matchedPrev?.reps ?? null,
               fallbackTargetReps: fallbackTarget,
               progressionEnabled: preferences.progressionSuggestionsEnabled,
             });
 
-            targetWeight =
-              suggestion.targetWeight > 0 ? suggestion.targetWeight : targetWeight;
+            targetWeight = isBodyweightOnly
+              ? 0
+              : suggestion.targetWeight > 0 || resolved.loadingType === "assisted"
+                ? suggestion.targetWeight
+                : targetWeight;
             targetReps = suggestion.targetReps;
-            previousWeight = matchedPrev?.weight ?? null;
+            previousWeight = isBodyweightOnly ? null : matchedPrev?.weight ?? null;
             previousReps = matchedPrev?.reps ?? null;
             progressionReason = suggestion.reasonType;
           } else if (setType === "warmup") {
             targetWeight =
-              targetWeight > 0 ? Math.round((targetWeight * 0.6) / 2.5) * 2.5 : 0;
+              !isBodyweightOnly && targetWeight > 0
+                ? Math.round((targetWeight * 0.6) / 2.5) * 2.5
+                : 0;
             targetReps = Math.min(resolved.minReps, 10);
           } else if (setType === "drop") {
             targetWeight =
-              targetWeight > 0
+              !isBodyweightOnly && targetWeight > 0
                 ? Math.max(0, Math.round((targetWeight * 0.75) / 2.5) * 2.5)
                 : 0;
             targetReps = resolved.maxReps;
@@ -689,25 +703,40 @@ export const useWorkoutStore = create<WorkoutStore>()(
 
       toggleSetCompleted: (sessionExerciseId, setId) => {
         const { activeSession } = get();
-        if (!activeSession) return;
+        if (!activeSession) return { ok: false, error: "No active session" };
 
         let shouldStartTimer = false;
         let completedSetNum: number | undefined;
         let resolvedRestSeconds = 90;
         let resolvedExerciseName: string | undefined;
+        let validationError: string | undefined;
 
         const exercisesList = useExerciseStore.getState().exercises;
         const preferences = usePreferencesStore.getState().preferences;
 
+        const targetEx = activeSession.exercises.find((ex) => ex.id === sessionExerciseId);
+        const targetSet = targetEx?.sets.find((s) => s.id === setId);
+        if (!targetEx || !targetSet) {
+          return { ok: false, error: "Set not found" };
+        }
+
+        const exMeta = exercisesList.find((e) => e.id === targetEx.exerciseId) || targetEx.exercise;
+        const resolved = resolveExerciseConfig({
+          exercise: exMeta,
+          sessionExercise: targetEx,
+          preferences,
+        });
+
+        if (!targetSet.isCompleted) {
+          const check = validateSetCompletion(targetSet, resolved.loadingType);
+          if (!check.valid) {
+            validationError = check.error;
+            return { ok: false, error: validationError };
+          }
+        }
+
         const updatedExercises = activeSession.exercises.map((ex) => {
           if (ex.id !== sessionExerciseId) return ex;
-
-          const exMeta = exercisesList.find((e) => e.id === ex.exerciseId) || ex.exercise;
-          const resolved = resolveExerciseConfig({
-            exercise: exMeta,
-            sessionExercise: ex,
-            preferences,
-          });
 
           return {
             ...ex,
@@ -743,6 +772,8 @@ export const useWorkoutStore = create<WorkoutStore>()(
         if (shouldStartTimer) {
           get().startRestTimer(resolvedRestSeconds, resolvedExerciseName, completedSetNum);
         }
+
+        return { ok: true };
       },
 
       startRestTimer: (seconds, exerciseName, setNumber) => {

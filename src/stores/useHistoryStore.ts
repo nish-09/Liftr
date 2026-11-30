@@ -2,6 +2,8 @@ import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { WorkoutSessionItem, PersonalRecordItem, SetLogItem } from "@/types";
 import { calculate1RM, calculateVolume } from "@/lib/calculations/strength";
+import { resolveExerciseLoadingType } from "@/lib/config/exerciseConfig";
+import { useExerciseStore } from "@/stores/useExerciseStore";
 import {
   syncCompletedSessionToSupabase,
   deleteWorkoutSessionFromSupabase,
@@ -34,9 +36,65 @@ export const useHistoryStore = create<HistoryStore>()(
         const newPRs: PersonalRecordItem[] = [];
 
         // Check new PRs across exercises in this session
+        const exercisesList = useExerciseStore.getState().exercises;
+
         newSession.exercises.forEach((ex) => {
+          const exMeta = exercisesList.find((e) => e.id === ex.exerciseId) || ex.exercise;
+          const loadingType = resolveExerciseLoadingType(exMeta);
+
           ex.sets.forEach((setLog) => {
-            if (!setLog.isCompleted || setLog.setType === "warmup" || setLog.weight <= 0) return;
+            if (!setLog.isCompleted || setLog.setType === "warmup" || setLog.reps <= 0) return;
+
+            if (loadingType === "bodyweight" || loadingType === "assisted") {
+              // Bodyweight and assisted sets track Max Reps PR (never misleading max_weight/1RM PRs)
+              const existingMaxReps = personalRecords.find(
+                (pr) => pr.exerciseId === ex.exerciseId && pr.prType === "max_reps"
+              );
+              const candidateBest = newPRs.find(
+                (pr) => pr.exerciseId === ex.exerciseId && pr.prType === "max_reps"
+              );
+              const currentBest = candidateBest?.value ?? existingMaxReps?.value ?? 0;
+
+              if (setLog.reps > currentBest) {
+                const prItem: PersonalRecordItem = {
+                  id: `pr-${crypto.randomUUID()}`,
+                  userId: newSession.userId,
+                  exerciseId: ex.exerciseId,
+                  prType: "max_reps",
+                  value: setLog.reps,
+                  weight: loadingType === "bodyweight" ? 0 : (setLog.weight || 0),
+                  reps: setLog.reps,
+                  achievedAt: newSession.completedAt || new Date().toISOString(),
+                };
+                const idx = newPRs.findIndex(
+                  (p) => p.exerciseId === ex.exerciseId && p.prType === "max_reps"
+                );
+                if (idx >= 0) newPRs[idx] = prItem;
+                else newPRs.push(prItem);
+              }
+              return;
+            }
+
+            if (setLog.weight <= 0) {
+              if (loadingType === "weighted_bodyweight") {
+                const existingMaxReps = personalRecords.find(
+                  (pr) => pr.exerciseId === ex.exerciseId && pr.prType === "max_reps"
+                );
+                if (!existingMaxReps || setLog.reps > existingMaxReps.value) {
+                  newPRs.push({
+                    id: `pr-${crypto.randomUUID()}`,
+                    userId: newSession.userId,
+                    exerciseId: ex.exerciseId,
+                    prType: "max_reps",
+                    value: setLog.reps,
+                    weight: 0,
+                    reps: setLog.reps,
+                    achievedAt: newSession.completedAt || new Date().toISOString(),
+                  });
+                }
+              }
+              return;
+            }
 
             const calculated1RM = calculate1RM(setLog.weight, setLog.reps);
 
@@ -44,8 +102,11 @@ export const useHistoryStore = create<HistoryStore>()(
             const existingMaxWeight = personalRecords.find(
               (pr) => pr.exerciseId === ex.exerciseId && pr.prType === "max_weight"
             );
-            if (!existingMaxWeight || setLog.weight > existingMaxWeight.value) {
-              newPRs.push({
+            const candidateW = newPRs.find(
+              (pr) => pr.exerciseId === ex.exerciseId && pr.prType === "max_weight"
+            );
+            if (setLog.weight > (candidateW?.value ?? existingMaxWeight?.value ?? 0)) {
+              const prItem: PersonalRecordItem = {
                 id: `pr-${crypto.randomUUID()}`,
                 userId: newSession.userId,
                 exerciseId: ex.exerciseId,
@@ -54,15 +115,23 @@ export const useHistoryStore = create<HistoryStore>()(
                 weight: setLog.weight,
                 reps: setLog.reps,
                 achievedAt: newSession.completedAt || new Date().toISOString(),
-              });
+              };
+              const idx = newPRs.findIndex(
+                (p) => p.exerciseId === ex.exerciseId && p.prType === "max_weight"
+              );
+              if (idx >= 0) newPRs[idx] = prItem;
+              else newPRs.push(prItem);
             }
 
             // Check 1RM PR
             const existing1RM = personalRecords.find(
               (pr) => pr.exerciseId === ex.exerciseId && pr.prType === "max_1rm"
             );
-            if (!existing1RM || calculated1RM > existing1RM.value) {
-              newPRs.push({
+            const candidate1RM = newPRs.find(
+              (pr) => pr.exerciseId === ex.exerciseId && pr.prType === "max_1rm"
+            );
+            if (calculated1RM > (candidate1RM?.value ?? existing1RM?.value ?? 0)) {
+              const prItem: PersonalRecordItem = {
                 id: `pr-${crypto.randomUUID()}`,
                 userId: newSession.userId,
                 exerciseId: ex.exerciseId,
@@ -71,7 +140,12 @@ export const useHistoryStore = create<HistoryStore>()(
                 weight: setLog.weight,
                 reps: setLog.reps,
                 achievedAt: newSession.completedAt || new Date().toISOString(),
-              });
+              };
+              const idx = newPRs.findIndex(
+                (p) => p.exerciseId === ex.exerciseId && p.prType === "max_1rm"
+              );
+              if (idx >= 0) newPRs[idx] = prItem;
+              else newPRs.push(prItem);
             }
           });
         });
@@ -157,13 +231,37 @@ export const useHistoryStore = create<HistoryStore>()(
 
       recalculatePRs: () => {
         const { sessions } = get();
+        const exercisesList = useExerciseStore.getState().exercises;
         const prMap = new Map<string, PersonalRecordItem>();
 
         sessions.forEach((s) => {
           if (s.status !== "completed") return;
           s.exercises.forEach((ex) => {
+            const exMeta = exercisesList.find((e) => e.id === ex.exerciseId) || ex.exercise;
+            const loadingType = resolveExerciseLoadingType(exMeta);
+
             ex.sets.forEach((setLog) => {
-              if (!setLog.isCompleted || setLog.setType === "warmup" || setLog.weight <= 0) return;
+              if (!setLog.isCompleted || setLog.setType === "warmup" || setLog.reps <= 0) return;
+
+              if (loadingType === "bodyweight" || loadingType === "assisted") {
+                const repsKey = `${ex.exerciseId}-max_reps`;
+                const currentMaxReps = prMap.get(repsKey);
+                if (!currentMaxReps || setLog.reps > currentMaxReps.value) {
+                  prMap.set(repsKey, {
+                    id: `pr-${crypto.randomUUID()}`,
+                    userId: s.userId,
+                    exerciseId: ex.exerciseId,
+                    prType: "max_reps",
+                    value: setLog.reps,
+                    weight: loadingType === "bodyweight" ? 0 : (setLog.weight || 0),
+                    reps: setLog.reps,
+                    achievedAt: s.completedAt || s.startedAt,
+                  });
+                }
+                return;
+              }
+
+              if (setLog.weight <= 0) return;
 
               const weightKey = `${ex.exerciseId}-max_weight`;
               const currentMaxWeight = prMap.get(weightKey);

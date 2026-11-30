@@ -1,4 +1,4 @@
-import { SetLogItem, SetType, WorkoutSessionItem } from "@/types";
+import { ExerciseLoadingType, SetLogItem, SetType, WorkoutSessionItem } from "@/types";
 
 export interface ProgressionInput {
   exerciseId: string;
@@ -6,6 +6,7 @@ export interface ProgressionInput {
   minReps: number;
   maxReps: number;
   increment: number;
+  loadingType?: ExerciseLoadingType;
   previousWeight?: number | null;
   previousReps?: number | null;
   fallbackTargetReps?: number | null;
@@ -17,7 +18,13 @@ export interface ProgressionSuggestion {
   targetWeight: number;
   targetReps: number;
   explanation: string;
-  reasonType: "FIRST_TIME" | "REP_PROGRESSION" | "WEIGHT_INCREASE" | "REPEAT_TARGET" | "DISABLED";
+  reasonType:
+    | "FIRST_TIME"
+    | "REP_PROGRESSION"
+    | "WEIGHT_INCREASE"
+    | "ASSISTANCE_REDUCED"
+    | "REPEAT_TARGET"
+    | "DISABLED";
 }
 
 export function isWorkingSetType(setType?: SetType | string | null): boolean {
@@ -88,20 +95,27 @@ export function calculateProgression(input: ProgressionInput): ProgressionSugges
     minReps = 8,
     maxReps = 12,
     increment = 2.5,
+    loadingType = "weighted",
     previousWeight,
     previousReps,
     fallbackTargetReps,
     progressionEnabled = true,
   } = input;
 
+  const isBodyweightOnly = loadingType === "bodyweight";
+  const isWeightedBodyweight = loadingType === "weighted_bodyweight";
+  const isAssisted = loadingType === "assisted";
+
   const workingIndex = Math.max(0, setNumber - 1);
   const baselineTarget = fallbackTargetReps
     ? Math.max(1, fallbackTargetReps)
     : getBaselineDescendingReps(minReps, workingIndex);
 
+  const prevW = isBodyweightOnly ? 0 : (previousWeight ?? 0);
+
   if (!progressionEnabled) {
     return {
-      targetWeight: previousWeight || 0,
+      targetWeight: prevW,
       targetReps: previousReps || baselineTarget,
       explanation: "Progression suggestions disabled in preferences.",
       reasonType: "DISABLED",
@@ -115,18 +129,64 @@ export function calculateProgression(input: ProgressionInput): ProgressionSugges
     previousReps <= 0
   ) {
     return {
-      targetWeight: previousWeight && previousWeight > 0 ? previousWeight : 0,
+      targetWeight: isBodyweightOnly ? 0 : prevW > 0 ? prevW : 0,
       targetReps: baselineTarget,
       explanation: `Baseline descending target: aim for ${baselineTarget} reps.`,
       reasonType: "FIRST_TIME",
     };
   }
 
-  const prevW = previousWeight ?? 0;
   const candidateReps = previousReps + 2;
 
   // Check upper rep ceiling
   if (candidateReps > maxReps) {
+    if (isBodyweightOnly) {
+      return {
+        targetWeight: 0,
+        targetReps: maxReps,
+        explanation: `Max ceiling of ${maxReps} reps reached. Maintain ${maxReps} solid bodyweight reps.`,
+        reasonType: "REPEAT_TARGET",
+      };
+    }
+
+    if (isAssisted) {
+      if (prevW > 0 && increment > 0) {
+        const nextAssistance = Math.max(0, Number((prevW - increment).toFixed(2)));
+        const resetTarget = getBaselineDescendingReps(minReps, workingIndex);
+        return {
+          targetWeight: nextAssistance,
+          targetReps: resetTarget,
+          explanation: `Ceiling of ${maxReps} reps exceeded (${candidateReps}). Reduce assistance by -${increment} kg to ${nextAssistance} kg assistance and target ${resetTarget} reps.`,
+          reasonType: "ASSISTANCE_REDUCED",
+        };
+      }
+      return {
+        targetWeight: 0,
+        targetReps: maxReps,
+        explanation: `Full unassisted ${maxReps} reps reached. Maintain ${maxReps} reps or graduate to bodyweight.`,
+        reasonType: "REPEAT_TARGET",
+      };
+    }
+
+    if (isWeightedBodyweight) {
+      if (increment > 0) {
+        const nextAddedWeight = Number((prevW + increment).toFixed(2));
+        const resetTarget = getBaselineDescendingReps(minReps, workingIndex);
+        return {
+          targetWeight: nextAddedWeight,
+          targetReps: resetTarget,
+          explanation: `Ceiling of ${maxReps} reps exceeded (${candidateReps}). Step up +${increment} kg added load to ${nextAddedWeight} kg and target ${resetTarget} reps.`,
+          reasonType: "WEIGHT_INCREASE",
+        };
+      }
+      return {
+        targetWeight: prevW,
+        targetReps: maxReps,
+        explanation: `Max ceiling of ${maxReps} reps reached. Maintain ${maxReps} reps.`,
+        reasonType: "REPEAT_TARGET",
+      };
+    }
+
     if (prevW > 0 && increment > 0) {
       const nextWeight = Number((prevW + increment).toFixed(2));
       const resetTarget = getBaselineDescendingReps(minReps, workingIndex);
@@ -138,7 +198,6 @@ export function calculateProgression(input: ProgressionInput): ProgressionSugges
       };
     }
 
-    // Bodyweight or 0-increment movement capped at maxReps
     return {
       targetWeight: prevW,
       targetReps: maxReps,
@@ -164,6 +223,7 @@ export function buildInitialExerciseSets(params: {
   sessionExerciseId: string;
   sessionId: string;
   exerciseId: string;
+  loadingType?: ExerciseLoadingType;
   workingSetCount: number;
   workingSetType?: SetType;
   warmupCount?: number;
@@ -179,6 +239,7 @@ export function buildInitialExerciseSets(params: {
     sessionExerciseId,
     sessionId,
     exerciseId,
+    loadingType = "weighted",
     workingSetCount,
     workingSetType = "normal",
     warmupCount = 0,
@@ -191,16 +252,21 @@ export function buildInitialExerciseSets(params: {
     previousWorkingSets,
   } = params;
 
+  const isBodyweightOnly = loadingType === "bodyweight";
   const sets: SetLogItem[] = [];
   let setCounter = 1;
 
   // Reference working weight from previous workout or plan default
-  const referenceWeight = previousWorkingSets[0]?.weight || defaultWeight || 0;
+  const referenceWeight = isBodyweightOnly
+    ? 0
+    : previousWorkingSets[0]?.weight || defaultWeight || 0;
 
   // 1. Warmup prep sets (never affect working-set progression)
   for (let w = 0; w < warmupCount; w++) {
     const warmupWeight =
-      referenceWeight > 0 ? Math.round((referenceWeight * 0.6) / 2.5) * 2.5 : 0;
+      !isBodyweightOnly && referenceWeight > 0
+        ? Math.round((referenceWeight * 0.6) / 2.5) * 2.5
+        : 0;
     sets.push({
       id: crypto.randomUUID(),
       sessionExerciseId,
@@ -239,20 +305,24 @@ export function buildInitialExerciseSets(params: {
           minReps,
           maxReps,
           increment,
-          previousWeight: prevSet?.weight ?? (idx === 0 ? defaultWeight : lastWeight),
+          loadingType,
+          previousWeight: isBodyweightOnly
+            ? 0
+            : prevSet?.weight ?? (idx === 0 ? defaultWeight : lastWeight),
           previousReps: prevSet?.reps ?? null,
           fallbackTargetReps: fallbackTarget,
           progressionEnabled,
         })
       : {
-          targetWeight: defaultWeight,
+          targetWeight: isBodyweightOnly ? 0 : defaultWeight,
           targetReps: minReps,
           explanation: "",
           reasonType: "FIRST_TIME",
         };
 
-    const resolvedWeight =
-      suggestion.targetWeight > 0
+    const resolvedWeight = isBodyweightOnly
+      ? 0
+      : suggestion.targetWeight > 0 || loadingType === "assisted"
         ? suggestion.targetWeight
         : prevSet?.weight ?? defaultWeight ?? 0;
 
@@ -268,7 +338,7 @@ export function buildInitialExerciseSets(params: {
       setType: workingSetType,
       weight: resolvedWeight,
       reps: 0, // User logs actual completed reps during workout
-      previousWeight: prevSet?.weight ?? null,
+      previousWeight: isBodyweightOnly ? null : (prevSet?.weight ?? null),
       previousReps: prevSet?.reps ?? null,
       targetWeight: resolvedWeight,
       targetReps: suggestion.targetReps,
@@ -280,7 +350,7 @@ export function buildInitialExerciseSets(params: {
   // 3. Drop sets at end (never affect working-set progression)
   for (let d = 0; d < dropCount; d++) {
     const dropWeight =
-      referenceWeight > 0
+      !isBodyweightOnly && referenceWeight > 0
         ? Math.max(0, Math.round((referenceWeight * 0.75) / 2.5) * 2.5)
         : 0;
     sets.push({

@@ -4,7 +4,16 @@ import postgres from "postgres";
 import { loadAndAssertLocalTestEnv, assertSafeLocalTestEmail } from "./lib/testEnvGuard";
 import { computeSessionElapsedMs, computeRestRemainingMs, RestTimerState } from "../src/stores/useWorkoutStore";
 import { resolveActiveWorkoutRecovery } from "../src/lib/sync/workoutRecovery";
-import { resolveExerciseConfig } from "../src/lib/config/exerciseConfig";
+import {
+  resolveExerciseConfig,
+  resolveExerciseLoadingType,
+  validateSetCompletion,
+  formatLoadWithReps,
+  doesLoadingTypeUseWeightInput,
+} from "../src/lib/config/exerciseConfig";
+import { formatSheetWeight } from "../src/lib/export/dataHandler";
+import { useHistoryStore } from "../src/stores/useHistoryStore";
+import { useExerciseStore } from "../src/stores/useExerciseStore";
 import {
   buildInitialExerciseSets,
   getLatestCompletedWorkingSets,
@@ -478,6 +487,201 @@ async function runTests() {
   assert.equal(offlineOnlyRes.session?.id, "sess-rec-1");
   assert.equal(offlineOnlyRes.shouldSyncToCloud, true);
   console.log("PASS: Multi-source recovery, ownership isolation, and clock-skew tests passed!");
+
+  console.log("\n=== 3.6. BODYWEIGHT, WEIGHTED BODYWEIGHT & ASSISTED LOADING TESTS ===");
+
+  // 1. Metadata-first classification & override support
+  const pushUpEx: Exercise = {
+    id: "00000000-0000-0000-0000-000000000104",
+    name: "Push-Up",
+    primaryMuscleGroup: "chest",
+    secondaryMuscleGroups: [],
+    equipment: "bodyweight",
+    weightUnit: "kg",
+    isSystem: true,
+    isFavorite: false,
+    isArchived: false,
+  };
+  assert.equal(resolveExerciseLoadingType(pushUpEx), "bodyweight");
+  assert.equal(doesLoadingTypeUseWeightInput("bodyweight"), false);
+
+  const weightedPullUpEx: Exercise = {
+    ...pushUpEx,
+    id: "ex-wbw",
+    name: "Weighted Pull-Up",
+    loadingType: "weighted_bodyweight",
+  };
+  assert.equal(resolveExerciseLoadingType(weightedPullUpEx), "weighted_bodyweight");
+  assert.equal(doesLoadingTypeUseWeightInput("weighted_bodyweight"), true);
+
+  const assistedDipEx: Exercise = {
+    ...pushUpEx,
+    id: "ex-ast",
+    name: "Assisted Dips",
+    equipment: "machine",
+    loadingType: "assisted",
+  };
+  assert.equal(resolveExerciseLoadingType(assistedDipEx), "assisted");
+  assert.equal(doesLoadingTypeUseWeightInput("assisted"), true);
+
+  // Explicit override on equipment=bodyweight works cleanly
+  const overriddenPushUp: Exercise = { ...pushUpEx, loadingType: "weighted_bodyweight" };
+  assert.equal(resolveExerciseLoadingType(overriddenPushUp), "weighted_bodyweight");
+
+  // 2. Set completion validation rules
+  assert.equal(validateSetCompletion({ weight: 0, reps: 12 }, "bodyweight").valid, true);
+  assert.equal(validateSetCompletion({ weight: 0, reps: 0 }, "bodyweight").valid, false);
+  assert.equal(validateSetCompletion({ weight: 0, reps: 8 }, "weighted").valid, false);
+  assert.equal(validateSetCompletion({ weight: 40, reps: 8 }, "weighted").valid, true);
+  assert.equal(validateSetCompletion({ weight: 10, reps: 8 }, "weighted_bodyweight").valid, true);
+  assert.equal(validateSetCompletion({ weight: 0, reps: 10 }, "weighted_bodyweight").valid, true);
+  assert.equal(validateSetCompletion({ weight: 30, reps: 8 }, "assisted").valid, true);
+
+  // 3. Previous performance & sheet formatting exclude 0 kg for ordinary bodyweight
+  assert.equal(formatLoadWithReps("bodyweight", 0, 12), "12 reps");
+  assert.equal(formatLoadWithReps("weighted", 20, 8), "20 kg × 8 reps");
+  assert.equal(formatLoadWithReps("weighted_bodyweight", 10, 8), "10 kg added × 8 reps");
+  assert.equal(formatLoadWithReps("assisted", 30, 8), "30 kg assistance × 8 reps");
+  assert.equal(
+    formatSheetWeight(
+      [
+        {
+          id: "s-bw-1",
+          sessionExerciseId: "se-bw",
+          sessionId: "sess-bw",
+          exerciseId: pushUpEx.id,
+          setNumber: 1,
+          setType: "normal",
+          weight: 0,
+          reps: 15,
+          isCompleted: true,
+        },
+      ],
+      "bodyweight"
+    ),
+    "BW"
+  );
+
+  // 4. Bodyweight rep progression [12, 10, 8] -> [14, 12, 10] without increasing weight
+  const bwNext = buildInitialExerciseSets({
+    sessionExerciseId: "se-bw-next",
+    sessionId: "sess-bw-next",
+    exerciseId: pushUpEx.id,
+    loadingType: "bodyweight",
+    workingSetCount: 3,
+    minReps: 8,
+    maxReps: 20,
+    increment: 0,
+    previousWorkingSets: [
+      { weight: 0, reps: 12 },
+      { weight: 0, reps: 10 },
+      { weight: 0, reps: 8 },
+    ],
+  });
+  assert.deepEqual(
+    bwNext.map((s) => ({ w: s.targetWeight, pw: s.previousWeight, tr: s.targetReps, pr: s.previousReps })),
+    [
+      { w: 0, pw: null, tr: 14, pr: 12 },
+      { w: 0, pw: null, tr: 12, pr: 10 },
+      { w: 0, pw: null, tr: 10, pr: 8 },
+    ]
+  );
+
+  // 5. Weighted bodyweight steps up added load from 0 -> +2.5 kg at ceiling
+  const wbwNext = buildInitialExerciseSets({
+    sessionExerciseId: "se-wbw",
+    sessionId: "sess-wbw",
+    exerciseId: weightedPullUpEx.id,
+    loadingType: "weighted_bodyweight",
+    workingSetCount: 2,
+    minReps: 8,
+    maxReps: 12,
+    increment: 2.5,
+    previousWorkingSets: [
+      { weight: 0, reps: 12 },
+      { weight: 0, reps: 8 },
+    ],
+  });
+  assert.deepEqual(
+    wbwNext.map((s) => ({ w: s.targetWeight, r: s.targetReps, reason: s.progressionReason })),
+    [
+      { w: 2.5, r: 8, reason: "WEIGHT_INCREASE" },
+      { w: 0, r: 10, reason: "REP_PROGRESSION" },
+    ]
+  );
+
+  // 6. Assisted progression increases reps first, then REDUCES assistance weight
+  const astRepStep = buildInitialExerciseSets({
+    sessionExerciseId: "se-ast-1",
+    sessionId: "sess-ast-1",
+    exerciseId: assistedDipEx.id,
+    loadingType: "assisted",
+    workingSetCount: 1,
+    minReps: 8,
+    maxReps: 12,
+    increment: 5,
+    previousWorkingSets: [{ weight: 30, reps: 8 }],
+  });
+  assert.equal(astRepStep[0].targetWeight, 30);
+  assert.equal(astRepStep[0].targetReps, 10);
+  assert.equal(astRepStep[0].progressionReason, "REP_PROGRESSION");
+
+  const astLoadStep = buildInitialExerciseSets({
+    sessionExerciseId: "se-ast-2",
+    sessionId: "sess-ast-2",
+    exerciseId: assistedDipEx.id,
+    loadingType: "assisted",
+    workingSetCount: 1,
+    minReps: 8,
+    maxReps: 12,
+    increment: 5,
+    previousWorkingSets: [{ weight: 30, reps: 12 }],
+  });
+  assert.equal(astLoadStep[0].targetWeight, 25);
+  assert.equal(astLoadStep[0].targetReps, 8);
+  assert.equal(astLoadStep[0].progressionReason, "ASSISTANCE_REDUCED");
+
+  // 7. PR detection records max_reps for bodyweight without bogus 0 kg max_weight PR
+  useExerciseStore.setState({ exercises: [pushUpEx] });
+  useHistoryStore.setState({ sessions: [], personalRecords: [] });
+  const { newPRs: bwPRs } = useHistoryStore.getState().addCompletedSession({
+    id: "sess-bw-pr",
+    userId: "user-bw",
+    name: "Bodyweight Day",
+    startedAt: new Date(t0).toISOString(),
+    completedAt: new Date(t0 + 600_000).toISOString(),
+    durationSeconds: 600,
+    status: "completed",
+    totalVolume: 0,
+    exercises: [
+      {
+        id: "se-bw-pr",
+        sessionId: "sess-bw-pr",
+        exerciseId: pushUpEx.id,
+        orderInSession: 1,
+        isCompleted: true,
+        exercise: pushUpEx,
+        sets: [
+          {
+            id: "set-bw-pr-1",
+            sessionExerciseId: "se-bw-pr",
+            sessionId: "sess-bw-pr",
+            exerciseId: pushUpEx.id,
+            setNumber: 1,
+            setType: "normal",
+            weight: 0,
+            reps: 18,
+            isCompleted: true,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(bwPRs.length, 1);
+  assert.equal(bwPRs[0].prType, "max_reps");
+  assert.equal(bwPRs[0].value, 18);
+
+  console.log("PASS: Bodyweight, weighted bodyweight & assisted loading tests passed!");
 
   if (UNIT_ONLY) {
     console.log("\n=== LIVE WORKOUT UNIT TESTS PASSED (--unit-only; DB tests skipped) ===");

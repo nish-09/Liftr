@@ -3,10 +3,12 @@ import {
   SessionExerciseItem,
   SetLogItem,
   Exercise,
+  ExerciseLoadingType,
   WeightLogItem,
   BodyMeasurementItem,
   WorkoutPlanItem,
 } from "@/types";
+import { resolveExerciseLoadingType } from "@/lib/config/exerciseConfig";
 
 export interface FullBackupData {
   version: string;
@@ -57,8 +59,15 @@ export function downloadWorkoutsCSV(sessions: WorkoutSessionItem[], exercises: E
   sessions.forEach((sess) => {
     const dateStr = sess.completedAt || sess.startedAt;
     sess.exercises.forEach((ex) => {
-      const exMeta = exercises.find((e) => e.id === ex.exerciseId);
+      const exMeta = exercises.find((e) => e.id === ex.exerciseId) || ex.exercise;
+      const loadingType = resolveExerciseLoadingType(exMeta);
       ex.sets.forEach((s) => {
+        const displayW =
+          loadingType === "bodyweight"
+            ? "BW"
+            : loadingType === "assisted"
+            ? `${s.weight} (assist)`
+            : s.weight;
         const row = [
           escapeCSVCell(dateStr.split("T")[0]),
           escapeCSVCell(sess.name),
@@ -67,9 +76,9 @@ export function downloadWorkoutsCSV(sessions: WorkoutSessionItem[], exercises: E
           escapeCSVCell(exMeta?.equipment || ""),
           escapeCSVCell(s.setNumber),
           escapeCSVCell(s.setType),
-          escapeCSVCell(s.weight),
+          escapeCSVCell(displayW),
           escapeCSVCell(s.reps),
-          escapeCSVCell((s.weight * s.reps).toFixed(1)),
+          escapeCSVCell(loadingType === "bodyweight" ? "0" : (s.weight * s.reps).toFixed(1)),
           escapeCSVCell(s.isCompleted ? "Yes" : "No"),
           escapeCSVCell(s.notes || ""),
         ];
@@ -184,12 +193,28 @@ export function getSessionDayLabel(
 /**
  * Formats working weight(s) for the spreadsheet Weight column.
  */
-export function formatSheetWeight(sets: SetLogItem[]): string {
+export function formatSheetWeight(
+  sets: SetLogItem[],
+  loadingType?: ExerciseLoadingType
+): string {
+  if (loadingType === "bodyweight") {
+    return "BW";
+  }
   const weighted = sets.filter((s) => (s.weight || 0) > 0);
-  if (weighted.length === 0) return "";
+  if (weighted.length === 0) {
+    if (loadingType === "weighted_bodyweight") return "BW";
+    if (loadingType === "assisted") return "0 assist";
+    return "";
+  }
   const uniqueWeights = Array.from(new Set(weighted.map((s) => s.weight)));
-  if (uniqueWeights.length === 1) return String(uniqueWeights[0]);
-  return sets.map((s) => s.weight || 0).join(" / ");
+  const raw =
+    uniqueWeights.length === 1
+      ? String(uniqueWeights[0])
+      : sets.map((s) => s.weight || 0).join(" / ");
+
+  if (loadingType === "weighted_bodyweight") return `+${raw}`;
+  if (loadingType === "assisted") return `-${raw} assist`;
+  return raw;
 }
 
 function escapeCSVCell(val: string | number | null | undefined): string {

@@ -531,6 +531,7 @@ async function performHydration(userId: string): Promise<HydrationResult> {
         targetMusclePart: (ex.target_muscle_part as string) || null,
         secondaryMuscleGroups: (ex.secondary_muscle_groups as string[]) || [],
         equipment: ex.equipment as Exercise["equipment"],
+        loadingType: (ex.loading_type as Exercise["loadingType"]) || null,
         weightUnit: (ex.weight_unit as Exercise["weightUnit"]) || "kg",
         defaultRestDuration:
           ex.default_rest_duration !== null && ex.default_rest_duration !== undefined

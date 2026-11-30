@@ -7,7 +7,13 @@ import { useWorkoutStore } from "@/stores/useWorkoutStore";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { usePreferencesStore } from "@/stores/usePreferencesStore";
-import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
+import {
+  resolveExerciseConfig,
+  doesLoadingTypeUseWeightInput,
+  getWeightColumnLabel,
+  getLoadingTypeLabel,
+  formatLoadWithReps,
+} from "@/lib/config/exerciseConfig";
 import {
   calculateProgression,
   getLatestCompletedWorkingSets,
@@ -84,6 +90,11 @@ export default function WorkoutsPage() {
   const [completionSummary, setCompletionSummary] = useState<CompletionSummary | null>(null);
   const [sessionNotes, setSessionNotes] = useState("");
   const [focusedExerciseId, setFocusedExerciseId] = useState<string | null>(null);
+  const [setValidationError, setSetValidationError] = useState<{
+    sessionExId: string;
+    setId: string;
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -405,6 +416,9 @@ export default function WorkoutsPage() {
             sessionExercise: sessionEx,
             preferences,
           });
+          const loadingType = resolvedConfig.loadingType;
+          const showWeightInput = doesLoadingTypeUseWeightInput(loadingType);
+          const weightColumnLabel = getWeightColumnLabel(loadingType);
           const previousWorkingSets = getLatestCompletedWorkingSets(
             sessions,
             sessionEx.exerciseId
@@ -426,7 +440,7 @@ export default function WorkoutsPage() {
               return {
                 prevLabel: null,
                 targetLabel: setLog.targetReps
-                  ? `${setLog.targetWeight && setLog.targetWeight > 0 ? `${setLog.targetWeight} kg × ` : ""}${setLog.targetReps} reps`
+                  ? formatLoadWithReps(loadingType, setLog.targetWeight, setLog.targetReps)
                   : "Drop Set",
                 targetRepsNum: setLog.targetReps ?? null,
                 reasonType: null as ProgressionSuggestion["reasonType"] | null,
@@ -450,11 +464,12 @@ export default function WorkoutsPage() {
                 minReps: resolvedConfig.minReps,
                 maxReps: resolvedConfig.maxReps,
                 increment: resolvedConfig.progressionIncrement,
-                previousWeight: fallbackPrev?.weight ?? setLog.weight,
+                loadingType,
+                previousWeight: loadingType === "bodyweight" ? 0 : (fallbackPrev?.weight ?? setLog.weight),
                 previousReps: fallbackPrev?.reps ?? null,
                 progressionEnabled: preferences.progressionSuggestionsEnabled,
               });
-              prevWeight = prevWeight ?? fallbackPrev?.weight ?? null;
+              prevWeight = loadingType === "bodyweight" ? null : (prevWeight ?? fallbackPrev?.weight ?? null);
               prevReps = prevReps ?? fallbackPrev?.reps ?? null;
               targetWeight = calc.targetWeight;
               targetReps = calc.targetReps;
@@ -464,16 +479,12 @@ export default function WorkoutsPage() {
 
             const prevLabel =
               prevReps !== null && prevReps !== undefined && prevReps > 0
-                ? prevWeight && prevWeight > 0
-                  ? `${prevWeight} kg × ${prevReps} reps`
-                  : `${prevReps} reps`
+                ? formatLoadWithReps(loadingType, prevWeight, prevReps)
                 : null;
 
             const targetLabel =
               targetReps !== null && targetReps !== undefined
-                ? targetWeight && targetWeight > 0
-                  ? `${targetWeight} kg × ${targetReps} reps`
-                  : `${targetReps} reps`
+                ? formatLoadWithReps(loadingType, targetWeight, targetReps)
                 : "—";
 
             return {
@@ -514,6 +525,14 @@ export default function WorkoutsPage() {
                       <h3 className="text-base sm:text-lg font-heading font-extrabold text-[#142746] truncate">
                         {exMeta?.name || "Exercise"}
                       </h3>
+                      {loadingType !== "weighted" && (
+                        <PastelBadge
+                          tone={loadingType === "bodyweight" ? "green" : loadingType === "assisted" ? "lavender" : "yellow"}
+                          className="text-[10px]"
+                        >
+                          {getLoadingTypeLabel(loadingType)}
+                        </PastelBadge>
+                      )}
                       {sessionEx.supersetGroup && (
                         <PastelBadge tone="lime" className="text-[10px]">
                           Superset {sessionEx.supersetGroup}
@@ -544,7 +563,11 @@ export default function WorkoutsPage() {
                       </span>
                       <span>•</span>
                       <span>
-                        +{resolvedConfig.progressionIncrement}kg step • {resolvedConfig.minReps}–{resolvedConfig.maxReps} reps
+                        {loadingType === "bodyweight"
+                          ? `Rep progression • ${resolvedConfig.minReps}–${resolvedConfig.maxReps} reps`
+                          : loadingType === "assisted"
+                          ? `-${resolvedConfig.progressionIncrement}kg assist • ${resolvedConfig.minReps}–${resolvedConfig.maxReps} reps`
+                          : `+${resolvedConfig.progressionIncrement}kg step • ${resolvedConfig.minReps}–${resolvedConfig.maxReps} reps`}
                       </span>
                       <span>•</span>
                       <span className="font-bold text-[#142746]">
@@ -566,6 +589,15 @@ export default function WorkoutsPage() {
                 </button>
               </div>
 
+              {setValidationError?.sessionExId === sessionEx.id && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-[#F8C3B5] border border-[#142746] px-3 py-2 text-xs font-bold text-[#142746]"
+                >
+                  {setValidationError.message}
+                </div>
+              )}
+
               {/* Desktop Table Layout */}
               <div className="hidden lg:block overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -574,7 +606,9 @@ export default function WorkoutsPage() {
                       <th className="py-2 px-2 w-14 text-center">Set</th>
                       <th className="py-2 px-2 min-w-[120px]">Previous</th>
                       <th className="py-2 px-2 min-w-[160px]">Today&apos;s Target</th>
-                      <th className="py-2 px-2 min-w-[130px]">Weight (kg)</th>
+                      {showWeightInput && weightColumnLabel && (
+                        <th className="py-2 px-2 min-w-[130px]">{weightColumnLabel}</th>
+                      )}
                       <th className="py-2 px-2 min-w-[115px]">Reps</th>
                       <th className="py-2 px-2 w-16 text-center">Done</th>
                       <th className="py-2 px-1 w-8"></th>
@@ -643,6 +677,14 @@ export default function WorkoutsPage() {
                                   +Weight
                                 </span>
                               )}
+                              {display.reasonType === "ASSISTANCE_REDUCED" && (
+                                <span
+                                  className="text-[10px] px-2 py-0.5 rounded-full bg-[#EBCBF7] border border-[#142746] font-bold"
+                                  title={display.explanation}
+                                >
+                                  -Assist
+                                </span>
+                              )}
                               {display.reasonType === "REP_PROGRESSION" && (
                                 <span
                                   className="text-[10px] px-2 py-0.5 rounded-full bg-[#BDF7B6] border border-[#142746] font-bold"
@@ -654,55 +696,62 @@ export default function WorkoutsPage() {
                             </div>
                           </td>
 
-                          <td className="py-2.5 px-2">
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateSet(sessionEx.id, setLog.id, {
-                                    weight: Math.max(0, Number((setLog.weight - 2.5).toFixed(2))),
-                                  })
-                                }
-                                className="w-7 h-8 rounded-lg bg-white hover:bg-[#E9FF91] text-[#142746] font-bold border border-[#142746] cursor-pointer"
-                              >
-                                -
-                              </button>
-                              <input
-                                type="number"
-                                step={0.5}
-                                min={0}
-                                value={setLog.weight === 0 ? "" : setLog.weight}
-                                onChange={(e) =>
-                                  updateSet(sessionEx.id, setLog.id, {
-                                    weight: Number(e.target.value) || 0,
-                                  })
-                                }
-                                placeholder="0"
-                                className="w-16 px-2 py-1.5 rounded-lg bg-white border-[1.5px] border-[#142746] text-[#142746] text-center font-bold text-xs focus:outline-none"
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateSet(sessionEx.id, setLog.id, {
-                                    weight: Number((setLog.weight + 2.5).toFixed(2)),
-                                  })
-                                }
-                                className="w-7 h-8 rounded-lg bg-white hover:bg-[#E9FF91] text-[#142746] font-bold border border-[#142746] cursor-pointer"
-                              >
-                                +
-                              </button>
-                            </div>
-                          </td>
+                          {showWeightInput && (
+                            <td className="py-2.5 px-2">
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSetValidationError(null);
+                                    updateSet(sessionEx.id, setLog.id, {
+                                      weight: Math.max(0, Number((setLog.weight - 2.5).toFixed(2))),
+                                    });
+                                  }}
+                                  className="w-7 h-8 rounded-lg bg-white hover:bg-[#E9FF91] text-[#142746] font-bold border border-[#142746] cursor-pointer"
+                                >
+                                  -
+                                </button>
+                                <input
+                                  type="number"
+                                  step={0.5}
+                                  min={0}
+                                  value={setLog.weight === 0 ? "" : setLog.weight}
+                                  onChange={(e) => {
+                                    setSetValidationError(null);
+                                    updateSet(sessionEx.id, setLog.id, {
+                                      weight: Number(e.target.value) || 0,
+                                    });
+                                  }}
+                                  placeholder="0"
+                                  aria-label={weightColumnLabel || "Weight"}
+                                  className="w-16 px-2 py-1.5 rounded-lg bg-white border-[1.5px] border-[#142746] text-[#142746] text-center font-bold text-xs focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSetValidationError(null);
+                                    updateSet(sessionEx.id, setLog.id, {
+                                      weight: Number((setLog.weight + 2.5).toFixed(2)),
+                                    });
+                                  }}
+                                  className="w-7 h-8 rounded-lg bg-white hover:bg-[#E9FF91] text-[#142746] font-bold border border-[#142746] cursor-pointer"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </td>
+                          )}
 
                           <td className="py-2.5 px-2">
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  setSetValidationError(null);
                                   updateSet(sessionEx.id, setLog.id, {
                                     reps: Math.max(0, setLog.reps - 1),
-                                  })
-                                }
+                                  });
+                                }}
                                 className="w-7 h-8 rounded-lg bg-white hover:bg-[#E9FF91] text-[#142746] font-bold border border-[#142746] cursor-pointer"
                               >
                                 -
@@ -711,19 +760,22 @@ export default function WorkoutsPage() {
                                 type="number"
                                 min={0}
                                 value={setLog.reps === 0 ? "" : setLog.reps}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  setSetValidationError(null);
                                   updateSet(sessionEx.id, setLog.id, {
                                     reps: parseInt(e.target.value, 10) || 0,
-                                  })
-                                }
+                                  });
+                                }}
                                 placeholder="0"
+                                aria-label="Reps"
                                 className="w-14 px-2 py-1.5 rounded-lg bg-white border-[1.5px] border-[#142746] text-[#142746] text-center font-bold text-xs focus:outline-none"
                               />
                               <button
                                 type="button"
-                                onClick={() =>
-                                  updateSet(sessionEx.id, setLog.id, { reps: setLog.reps + 1 })
-                                }
+                                onClick={() => {
+                                  setSetValidationError(null);
+                                  updateSet(sessionEx.id, setLog.id, { reps: setLog.reps + 1 });
+                                }}
                                 className="w-7 h-8 rounded-lg bg-white hover:bg-[#E9FF91] text-[#142746] font-bold border border-[#142746] cursor-pointer"
                               >
                                 +
@@ -734,7 +786,18 @@ export default function WorkoutsPage() {
                           <td className="py-2.5 px-2 text-center">
                             <button
                               type="button"
-                              onClick={() => toggleSetCompleted(sessionEx.id, setLog.id)}
+                              onClick={() => {
+                                const res = toggleSetCompleted(sessionEx.id, setLog.id);
+                                if (!res.ok && res.error) {
+                                  setSetValidationError({
+                                    sessionExId: sessionEx.id,
+                                    setId: setLog.id,
+                                    message: res.error,
+                                  });
+                                } else {
+                                  setSetValidationError(null);
+                                }
+                              }}
                               className={cn(
                                 "w-8 h-8 rounded-xl flex items-center justify-center transition-all cursor-pointer mx-auto border-[1.5px] border-[#142746]",
                                 isCompleted
@@ -822,6 +885,11 @@ export default function WorkoutsPage() {
                                 +Weight
                               </span>
                             )}
+                            {display.reasonType === "ASSISTANCE_REDUCED" && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#EBCBF7] border border-[#142746] text-[#142746] font-bold">
+                                -Assist
+                              </span>
+                            )}
                             {display.reasonType === "REP_PROGRESSION" && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#BDF7B6] border border-[#142746] text-[#142746] font-bold">
                                 +2 Reps
@@ -833,7 +901,18 @@ export default function WorkoutsPage() {
                         <div className="flex items-center gap-1.5 ml-auto">
                           <button
                             type="button"
-                            onClick={() => toggleSetCompleted(sessionEx.id, setLog.id)}
+                            onClick={() => {
+                              const res = toggleSetCompleted(sessionEx.id, setLog.id);
+                              if (!res.ok && res.error) {
+                                setSetValidationError({
+                                  sessionExId: sessionEx.id,
+                                  setId: setLog.id,
+                                  message: res.error,
+                                });
+                              } else {
+                                setSetValidationError(null);
+                              }
+                            }}
                             className={cn(
                               "min-h-[44px] px-3.5 py-2 rounded-xl border-[1.5px] border-[#142746] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer",
                               isCompleted ? "bg-[#142746] text-[#BDF7B6]" : "bg-[#E9FF91] text-[#142746]"
@@ -853,50 +932,60 @@ export default function WorkoutsPage() {
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
-                        <div>
-                          <span className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
-                            Weight (kg)
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateSet(sessionEx.id, setLog.id, {
-                                  weight: Math.max(0, Number((setLog.weight - 2.5).toFixed(2))),
-                                })
-                              }
-                              className="w-11 h-11 shrink-0 rounded-xl bg-white border-[1.5px] border-[#142746] font-bold text-base cursor-pointer"
-                            >
-                              -
-                            </button>
-                            <input
-                              type="number"
-                              inputMode="decimal"
-                              step={0.5}
-                              min={0}
-                              value={setLog.weight === 0 ? "" : setLog.weight}
-                              onChange={(e) =>
-                                updateSet(sessionEx.id, setLog.id, {
-                                  weight: Number(e.target.value) || 0,
-                                })
-                              }
-                              placeholder="0"
-                              className="w-full min-w-0 h-11 rounded-xl bg-white border-[1.5px] border-[#142746] text-center font-bold text-sm"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateSet(sessionEx.id, setLog.id, {
-                                  weight: Number((setLog.weight + 2.5).toFixed(2)),
-                                })
-                              }
-                              className="w-11 h-11 shrink-0 rounded-xl bg-white border-[1.5px] border-[#142746] font-bold text-base cursor-pointer"
-                            >
-                              +
-                            </button>
+                      <div
+                        className={cn(
+                          "grid gap-3",
+                          showWeightInput ? "grid-cols-1 min-[380px]:grid-cols-2" : "grid-cols-1"
+                        )}
+                      >
+                        {showWeightInput && (
+                          <div>
+                            <span className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
+                              {weightColumnLabel || "Weight (kg)"}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSetValidationError(null);
+                                  updateSet(sessionEx.id, setLog.id, {
+                                    weight: Math.max(0, Number((setLog.weight - 2.5).toFixed(2))),
+                                  });
+                                }}
+                                className="w-11 h-11 shrink-0 rounded-xl bg-white border-[1.5px] border-[#142746] font-bold text-base cursor-pointer"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                step={0.5}
+                                min={0}
+                                value={setLog.weight === 0 ? "" : setLog.weight}
+                                onChange={(e) => {
+                                  setSetValidationError(null);
+                                  updateSet(sessionEx.id, setLog.id, {
+                                    weight: Number(e.target.value) || 0,
+                                  });
+                                }}
+                                placeholder="0"
+                                className="w-full min-w-0 h-11 rounded-xl bg-white border-[1.5px] border-[#142746] text-center font-bold text-sm"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSetValidationError(null);
+                                  updateSet(sessionEx.id, setLog.id, {
+                                    weight: Number((setLog.weight + 2.5).toFixed(2)),
+                                  });
+                                }}
+                                className="w-11 h-11 shrink-0 rounded-xl bg-white border-[1.5px] border-[#142746] font-bold text-base cursor-pointer"
+                              >
+                                +
+                              </button>
+                            </div>
                           </div>
-                        </div>
+                        )}
 
                         <div>
                           <span className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
@@ -905,11 +994,12 @@ export default function WorkoutsPage() {
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                setSetValidationError(null);
                                 updateSet(sessionEx.id, setLog.id, {
                                   reps: Math.max(0, setLog.reps - 1),
-                                })
-                              }
+                                });
+                              }}
                               className="w-11 h-11 shrink-0 rounded-xl bg-white border-[1.5px] border-[#142746] font-bold text-base cursor-pointer"
                             >
                               -
@@ -919,19 +1009,21 @@ export default function WorkoutsPage() {
                               inputMode="numeric"
                               min={0}
                               value={setLog.reps === 0 ? "" : setLog.reps}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                setSetValidationError(null);
                                 updateSet(sessionEx.id, setLog.id, {
                                   reps: parseInt(e.target.value, 10) || 0,
-                                })
-                              }
+                                });
+                              }}
                               placeholder="0"
                               className="w-full min-w-0 h-11 rounded-xl bg-white border-[1.5px] border-[#142746] text-center font-bold text-sm"
                             />
                             <button
                               type="button"
-                              onClick={() =>
-                                updateSet(sessionEx.id, setLog.id, { reps: setLog.reps + 1 })
-                              }
+                              onClick={() => {
+                                setSetValidationError(null);
+                                updateSet(sessionEx.id, setLog.id, { reps: setLog.reps + 1 });
+                              }}
                               className="w-11 h-11 shrink-0 rounded-xl bg-white border-[1.5px] border-[#142746] font-bold text-base cursor-pointer"
                             >
                               +

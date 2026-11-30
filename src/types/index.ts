@@ -27,6 +27,11 @@ export type MeasurementUnit = "cm" | "in";
 export type SetType = "normal" | "warmup" | "drop" | "failure";
 export type GoalType = "gain" | "loss" | "maintenance";
 export type SessionStatus = "active" | "paused" | "completed" | "discarded";
+export type ExerciseLoadingType =
+  | "weighted"
+  | "bodyweight"
+  | "weighted_bodyweight"
+  | "assisted";
 
 export interface Exercise {
   id: string;
@@ -36,6 +41,7 @@ export interface Exercise {
   targetMusclePart?: string | null;
   secondaryMuscleGroups: string[];
   equipment: Equipment;
+  loadingType?: ExerciseLoadingType | null;
   weightUnit: WeightUnit;
   defaultRestDuration?: number | null; // in seconds; null = inherit global preference
   progressionIncrement?: number | null; // null = inherit global preference
@@ -64,7 +70,13 @@ export interface SetLogItem {
   previousReps?: number | null;
   targetWeight?: number | null;
   targetReps?: number | null;
-  progressionReason?: "FIRST_TIME" | "REP_PROGRESSION" | "WEIGHT_INCREASE" | "REPEAT_TARGET" | "DISABLED";
+  progressionReason?:
+    | "FIRST_TIME"
+    | "REP_PROGRESSION"
+    | "WEIGHT_INCREASE"
+    | "ASSISTANCE_REDUCED"
+    | "REPEAT_TARGET"
+    | "DISABLED";
   notes?: string | null;
 }
 

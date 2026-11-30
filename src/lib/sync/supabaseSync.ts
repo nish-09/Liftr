@@ -460,6 +460,7 @@ export async function syncCustomExerciseToSupabase(ex: Exercise): Promise<boolea
       target_muscle_part: ex.targetMusclePart || null,
       secondary_muscle_groups: ex.secondaryMuscleGroups || [],
       equipment: ex.equipment,
+      loading_type: ex.loadingType || null,
       weight_unit: ex.weightUnit || "kg",
       default_rest_duration: ex.defaultRestDuration ?? null,
       progression_increment: ex.progressionIncrement ?? null,

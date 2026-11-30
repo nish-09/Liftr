@@ -1,5 +1,6 @@
 import { ArrowUp, ArrowDown, Trash2 } from "lucide-react";
 import { Exercise, PlanExerciseItem, SetType } from "@/types";
+import { resolveExerciseLoadingType } from "@/lib/config/exerciseConfig";
 import { cn } from "@/lib/utils";
 
 interface PlanExerciseRowProps {
@@ -34,6 +35,9 @@ export function PlanExerciseRow({
   const warmupSets = pe.warmupSets ?? 0;
   const dropSets = pe.dropSets ?? 0;
   const supersetGroup = pe.supersetGroup || "";
+  const loadingType = resolveExerciseLoadingType(exerciseMeta);
+  const isBodyweightOnly = loadingType === "bodyweight";
+  const isAssisted = loadingType === "assisted";
 
   return (
     <div
@@ -161,18 +165,30 @@ export function PlanExerciseRow({
 
         <div>
           <label className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
-            Start Weight (kg)
+            {isBodyweightOnly
+              ? "Resistance"
+              : isAssisted
+              ? "Assistance (kg)"
+              : loadingType === "weighted_bodyweight"
+              ? "Added Weight (kg)"
+              : "Start Weight (kg)"}
           </label>
-          <input
-            type="number"
-            min={0}
-            step={0.5}
-            value={pe.defaultWeight}
-            onChange={(e) =>
-              onUpdate(planId, dayId, pe.id, { defaultWeight: Number(e.target.value) })
-            }
-            className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs focus:outline-none"
-          />
+          {isBodyweightOnly ? (
+            <div className="w-full px-2.5 py-1.5 rounded-xl bg-[#BDF7B6]/45 border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs text-center">
+              Bodyweight Only
+            </div>
+          ) : (
+            <input
+              type="number"
+              min={0}
+              step={0.5}
+              value={pe.defaultWeight}
+              onChange={(e) =>
+                onUpdate(planId, dayId, pe.id, { defaultWeight: Number(e.target.value) })
+              }
+              className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs focus:outline-none"
+            />
+          )}
         </div>
 
         <div>
@@ -193,20 +209,30 @@ export function PlanExerciseRow({
 
         <div>
           <label className="text-[10px] font-bold uppercase text-[#8993A5] block mb-1">
-            Step (+kg)
+            {isBodyweightOnly
+              ? "Progression"
+              : isAssisted
+              ? "Assist Reduce (-kg)"
+              : "Step (+kg)"}
           </label>
-          <input
-            type="number"
-            min={0.5}
-            step={0.5}
-            value={pe.progressionIncrement}
-            onChange={(e) =>
-              onUpdate(planId, dayId, pe.id, {
-                progressionIncrement: Number(e.target.value),
-              })
-            }
-            className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs focus:outline-none"
-          />
+          {isBodyweightOnly ? (
+            <div className="w-full px-2.5 py-1.5 rounded-xl bg-[#E9FF91]/55 border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs text-center">
+              +2 Reps / Set
+            </div>
+          ) : (
+            <input
+              type="number"
+              min={0.5}
+              step={0.5}
+              value={pe.progressionIncrement}
+              onChange={(e) =>
+                onUpdate(planId, dayId, pe.id, {
+                  progressionIncrement: Number(e.target.value),
+                })
+              }
+              className="w-full px-2.5 py-1.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] font-bold text-xs focus:outline-none"
+            />
+          )}
         </div>
       </div>
 

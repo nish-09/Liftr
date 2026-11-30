@@ -7,6 +7,7 @@ import { useDashboardUser } from "@/components/common/UserContext";
 import { hasMoreWorkoutHistory, loadRemainingWorkoutHistory } from "@/lib/sync/hydration";
 import { ProgressSkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { calculate1RM } from "@/lib/calculations/strength";
+import { resolveExerciseLoadingType, formatLoadWithReps } from "@/lib/config/exerciseConfig";
 import MuscleHeatmap from "@/components/analytics/MuscleHeatmap";
 import {
   NEO_TOOLTIP_STYLE,
@@ -73,8 +74,21 @@ export default function ProgressPage() {
       }));
   }, [filteredSessions]);
 
+  const selectedExerciseMeta = useMemo(
+    () => exercises.find((e) => e.id === activeExerciseId),
+    [exercises, activeExerciseId]
+  );
+  const selectedLoadingType = resolveExerciseLoadingType(selectedExerciseMeta);
+
   const exerciseProgressData = useMemo(() => {
-    const dataPoints: { date: string; maxWeight: number; estimated1RM: number }[] = [];
+    const dataPoints: {
+      date: string;
+      maxWeight: number;
+      estimated1RM: number;
+      maxReps: number;
+      totalReps: number;
+      minAssistance: number;
+    }[] = [];
 
     [...sessions]
       .sort(
@@ -87,16 +101,33 @@ export default function ProgressPage() {
         if (found) {
           let highestWeight = 0;
           let highest1RM = 0;
+          let highestReps = 0;
+          let sumReps = 0;
+          let lowestAssist = Number.POSITIVE_INFINITY;
+          let hasCompletedSet = false;
 
           found.sets.forEach((s) => {
-            if (s.isCompleted && s.setType !== "warmup" && s.weight > 0) {
-              if (s.weight > highestWeight) highestWeight = s.weight;
-              const calc = calculate1RM(s.weight, s.reps);
-              if (calc > highest1RM) highest1RM = calc;
+            if (s.isCompleted && s.setType !== "warmup" && s.reps > 0) {
+              hasCompletedSet = true;
+              if (s.reps > highestReps) highestReps = s.reps;
+              sumReps += s.reps;
+
+              if (selectedLoadingType === "assisted") {
+                if ((s.weight ?? 0) < lowestAssist) lowestAssist = s.weight ?? 0;
+              } else if (selectedLoadingType !== "bodyweight" && s.weight > 0) {
+                if (s.weight > highestWeight) highestWeight = s.weight;
+                const calc = calculate1RM(s.weight, s.reps);
+                if (calc > highest1RM) highest1RM = calc;
+              }
             }
           });
 
-          if (highestWeight > 0) {
+          const shouldInclude =
+            selectedLoadingType === "bodyweight" || selectedLoadingType === "assisted"
+              ? hasCompletedSet
+              : highestWeight > 0;
+
+          if (shouldInclude) {
             dataPoints.push({
               date: new Date(sess.completedAt || sess.startedAt).toLocaleDateString(
                 "en-US",
@@ -104,13 +135,16 @@ export default function ProgressPage() {
               ),
               maxWeight: highestWeight,
               estimated1RM: highest1RM,
+              maxReps: highestReps,
+              totalReps: sumReps,
+              minAssistance: Number.isFinite(lowestAssist) ? lowestAssist : 0,
             });
           }
         }
       });
 
     return dataPoints;
-  }, [sessions, activeExerciseId]);
+  }, [sessions, activeExerciseId, selectedLoadingType]);
 
   const muscleDistributionData = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -302,7 +336,11 @@ export default function ProgressPage() {
       <PastelCard tone="white" className="p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <h3 className="font-heading font-extrabold text-base text-[#142746]">
-            Estimated 1RM Progression
+            {selectedLoadingType === "bodyweight"
+              ? "Bodyweight Rep Progression"
+              : selectedLoadingType === "assisted"
+              ? "Assisted Reps & Assistance Load"
+              : "Estimated 1RM Progression"}
           </h3>
 
           <select
@@ -339,24 +377,70 @@ export default function ProgressPage() {
                 <XAxis dataKey="date" stroke={CHART_AXIS_COLOR} fontSize={11} interval="preserveStartEnd" />
                 <YAxis stroke={CHART_AXIS_COLOR} fontSize={11} width={44} />
                 <Tooltip contentStyle={NEO_TOOLTIP_STYLE} />
-                <Area
-                  type="monotone"
-                  dataKey="estimated1RM"
-                  name="Est 1RM (kg)"
-                  stroke="#142746"
-                  strokeWidth={2.5}
-                  fill="#F8C3B5"
-                  fillOpacity={0.55}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="maxWeight"
-                  name="Max Weight (kg)"
-                  stroke="#142746"
-                  strokeDasharray="4 4"
-                  strokeWidth={2}
-                  fill="none"
-                />
+                {selectedLoadingType === "bodyweight" ? (
+                  <>
+                    <Area
+                      type="monotone"
+                      dataKey="maxReps"
+                      name="Max Reps / Set"
+                      stroke="#142746"
+                      strokeWidth={2.5}
+                      fill="#BDF7B6"
+                      fillOpacity={0.6}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="totalReps"
+                      name="Total Reps"
+                      stroke="#142746"
+                      strokeDasharray="4 4"
+                      strokeWidth={2}
+                      fill="none"
+                    />
+                  </>
+                ) : selectedLoadingType === "assisted" ? (
+                  <>
+                    <Area
+                      type="monotone"
+                      dataKey="maxReps"
+                      name="Max Reps"
+                      stroke="#142746"
+                      strokeWidth={2.5}
+                      fill="#EBCBF7"
+                      fillOpacity={0.6}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="minAssistance"
+                      name="Lowest Assistance (kg)"
+                      stroke="#142746"
+                      strokeDasharray="4 4"
+                      strokeWidth={2}
+                      fill="none"
+                    />
+                  </>
+                ) : (
+                  <>
+                    <Area
+                      type="monotone"
+                      dataKey="estimated1RM"
+                      name="Est 1RM (kg)"
+                      stroke="#142746"
+                      strokeWidth={2.5}
+                      fill="#F8C3B5"
+                      fillOpacity={0.55}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="maxWeight"
+                      name={selectedLoadingType === "weighted_bodyweight" ? "Max Added (kg)" : "Max Weight (kg)"}
+                      stroke="#142746"
+                      strokeDasharray="4 4"
+                      strokeWidth={2}
+                      fill="none"
+                    />
+                  </>
+                )}
               </AreaChart>
             </ResponsiveContainer>
           )}
@@ -376,6 +460,7 @@ export default function ProgressPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {personalRecords.map((pr) => {
               const exMeta = exercises.find((ex) => ex.id === pr.exerciseId);
+              const prLoading = resolveExerciseLoadingType(exMeta);
 
               return (
                 <div
@@ -387,7 +472,8 @@ export default function ProgressPage() {
                       {exMeta?.name || pr.exerciseName || "Exercise"}
                     </h4>
                     <span className="text-[11px] font-medium text-[#8993A5] capitalize">
-                      {pr.prType.replace("_", " ")}: {pr.weight} kg × {pr.reps} reps
+                      {pr.prType.replace("_", " ")}:{" "}
+                      {formatLoadWithReps(prLoading, pr.weight, pr.reps)}
                     </span>
                   </div>
                   <div className="px-2.5 py-1 rounded-xl bg-[#F8C3B5] border border-[#142746] font-extrabold text-xs text-[#142746] shrink-0">

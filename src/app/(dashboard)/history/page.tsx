@@ -8,6 +8,7 @@ import { useDashboardUser } from "@/components/common/UserContext";
 import { hasMoreWorkoutHistory, loadRemainingWorkoutHistory } from "@/lib/sync/hydration";
 import { HistorySkeleton } from "@/components/skeletons/DashboardSkeletons";
 import { formatDuration, cn } from "@/lib/utils";
+import { resolveExerciseLoadingType } from "@/lib/config/exerciseConfig";
 import { calculateVolume } from "@/lib/calculations/strength";
 import {
   downloadWorkoutSheetCSV,
@@ -678,6 +679,7 @@ export default function HistoryPage() {
                         const exMeta =
                           exercises.find((ex) => ex.id === sessionEx.exerciseId) ||
                           sessionEx.exercise;
+                        const loadingType = resolveExerciseLoadingType(exMeta);
                         const planEx = matchedPlanDay?.exercises.find(
                           (pe) => pe.exerciseId === sessionEx.exerciseId
                         );
@@ -693,7 +695,7 @@ export default function HistoryPage() {
                           planEx?.restDuration ??
                           exMeta?.defaultRestDuration ??
                           120;
-                        const weightDisplay = formatSheetWeight(workingSets);
+                        const weightDisplay = formatSheetWeight(workingSets, loadingType);
 
                         return (
                           <tr
@@ -723,12 +725,18 @@ export default function HistoryPage() {
                               />
                             </td>
                             <td className="p-0 border-r border-[#142746]/15">
-                              <EditableCell
-                                type="text"
-                                value={weightDisplay}
-                                placeholder=""
-                                onCommit={(val) => handleCommitWeight(sess, sessionEx, val)}
-                              />
+                              {loadingType === "bodyweight" ? (
+                                <div className="w-full h-full min-h-[36px] px-2.5 py-1.5 text-xs font-bold text-[#142746]/70 flex items-center justify-center bg-[#BDF7B6]/20">
+                                  BW
+                                </div>
+                              ) : (
+                                <EditableCell
+                                  type="text"
+                                  value={weightDisplay}
+                                  placeholder=""
+                                  onCommit={(val) => handleCommitWeight(sess, sessionEx, val)}
+                                />
+                              )}
                             </td>
                             {setColumnHeaders.map((_, setIdx) => {
                               const setItem = workingSets[setIdx];
