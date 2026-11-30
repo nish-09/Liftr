@@ -263,9 +263,41 @@ async function runSecurityAudit() {
   await clientA.auth.signInWithPassword({ email: emailA, password: pw });
   await clientB.auth.signInWithPassword({ email: emailB, password: pw });
 
-  // User A creates private workout session, custom routine & weight log
+  // Helper to verify User B cannot SELECT, INSERT (spoofing User A), UPDATE, or DELETE User A's row
+  const assertModuleIsolation = async (opts: {
+    label: string;
+    table: string;
+    rowId: string;
+    idColumn?: string;
+    spoofedInsertPayload?: Record<string, unknown>;
+    updatePatch: Record<string, unknown>;
+  }) => {
+    const col = opts.idColumn || "id";
+    const { data: sel } = await clientB.from(opts.table).select("*").eq(col, opts.rowId);
+    assert.equal(sel?.length ?? 0, 0, `${opts.label}: User B must not SELECT User A row`);
+
+    if (opts.spoofedInsertPayload) {
+      const { error: insErr } = await clientB.from(opts.table).insert(opts.spoofedInsertPayload);
+      assert.ok(insErr, `${opts.label}: User B must not INSERT row spoofed with User A ownership`);
+    }
+
+    const { data: upd } = await clientB
+      .from(opts.table)
+      .update(opts.updatePatch)
+      .eq(col, opts.rowId)
+      .select();
+    assert.equal(upd?.length ?? 0, 0, `${opts.label}: User B must not UPDATE User A row`);
+
+    const { data: del } = await clientB
+      .from(opts.table)
+      .delete()
+      .eq(col, opts.rowId)
+      .select();
+    assert.equal(del?.length ?? 0, 0, `${opts.label}: User B must not DELETE User A row`);
+  };
+
+  // 1. Workouts (`workout_sessions`)
   const sessAId = crypto.randomUUID();
-  const routineAId = crypto.randomUUID();
   const { error: insSessErr } = await clientA.from("workout_sessions").insert({
     id: sessAId,
     user_id: uA.user.id,
@@ -276,7 +308,41 @@ async function runSecurityAudit() {
     total_volume: 1000,
   });
   assert.equal(insSessErr, null);
+  await assertModuleIsolation({
+    label: "Workouts",
+    table: "workout_sessions",
+    rowId: sessAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      name: "Spoofed Workout",
+      started_at: new Date().toISOString(),
+    },
+    updatePatch: { name: "Pwned" },
+  });
 
+  // 2. Workout plans (`workout_plans`)
+  const planAId = crypto.randomUUID();
+  const { error: insPlanErr } = await clientA.from("workout_plans").insert({
+    id: planAId,
+    user_id: uA.user.id,
+    name: "Private A Plan",
+  });
+  assert.equal(insPlanErr, null);
+  await assertModuleIsolation({
+    label: "Workout plans",
+    table: "workout_plans",
+    rowId: planAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      name: "Spoofed Plan",
+    },
+    updatePatch: { name: "Pwned Plan" },
+  });
+
+  // 3. Workout routines (`workout_routines`)
+  const routineAId = crypto.randomUUID();
   const { error: insRoutineErr } = await clientA.from("workout_routines").insert({
     id: routineAId,
     user_id: uA.user.id,
@@ -285,34 +351,301 @@ async function runSecurityAudit() {
     is_system: false,
   });
   assert.equal(insRoutineErr, null);
+  await assertModuleIsolation({
+    label: "Workout routines",
+    table: "workout_routines",
+    rowId: routineAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      name: "Spoofed Routine",
+      routine_type: "warmup",
+      is_system: false,
+    },
+    updatePatch: { name: "Pwned Routine" },
+  });
 
-  // User B attempts IDOR reads, updates, deletes, and cross-tenant FK linking
-  const { data: bReadsA } = await clientB.from("workout_sessions").select("*").eq("id", sessAId);
-  assert.equal(bReadsA?.length ?? 0, 0);
+  // 4. Warm-up & mobility logs (`workout_session_sections`, `workout_section_exercises`, `workout_section_set_logs`)
+  const secAId = crypto.randomUUID();
+  const secExAId = crypto.randomUUID();
+  const secLogAId = crypto.randomUUID();
+  const { error: insSecErr } = await clientA.from("workout_session_sections").insert({
+    id: secAId,
+    session_id: sessAId,
+    section_type: "warmup",
+    status: "completed",
+  });
+  assert.equal(insSecErr, null);
+  const { error: insSecExErr } = await clientA.from("workout_section_exercises").insert({
+    id: secExAId,
+    section_id: secAId,
+    session_id: sessAId,
+    exercise_name: "Jumping Jacks",
+    section_type: "warmup",
+  });
+  assert.equal(insSecExErr, null);
+  const { error: insSecLogErr } = await clientA.from("workout_section_set_logs").insert({
+    id: secLogAId,
+    section_exercise_id: secExAId,
+    session_id: sessAId,
+    user_id: uA.user.id,
+    set_number: 1,
+    duration_seconds: 60,
+    is_completed: true,
+  });
+  assert.equal(insSecLogErr, null);
+  await assertModuleIsolation({
+    label: "Warm-up/Mobility sections",
+    table: "workout_session_sections",
+    rowId: secAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      session_id: sessAId,
+      section_type: "mobility",
+    },
+    updatePatch: { skip_reason: "Tampered" },
+  });
+  await assertModuleIsolation({
+    label: "Warm-up/Mobility logs",
+    table: "workout_section_set_logs",
+    rowId: secLogAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      section_exercise_id: secExAId,
+      session_id: sessAId,
+      user_id: uA.user.id,
+      set_number: 2,
+    },
+    updatePatch: { duration_seconds: 999 },
+  });
 
-  const { data: bUpdatesA } = await clientB
-    .from("workout_sessions")
-    .update({ name: "Pwned" })
-    .eq("id", sessAId)
-    .select();
-  assert.equal(bUpdatesA?.length ?? 0, 0);
+  // 5. Nutrition (`meal_logs`, `food_items`)
+  const mealAId = crypto.randomUUID();
+  const foodAId = crypto.randomUUID();
+  const { error: insFoodErr } = await clientA.from("food_items").insert({
+    id: foodAId,
+    user_id: uA.user.id,
+    name: "Private A Food",
+    category: "Custom",
+    serving_size: 100,
+    serving_unit: "g",
+    calories: 250,
+    protein: 20,
+    carbohydrates: 10,
+    fat: 12,
+    is_verified: false,
+  });
+  assert.equal(insFoodErr, null);
+  const { error: insMealErr } = await clientA.from("meal_logs").insert({
+    id: mealAId,
+    user_id: uA.user.id,
+    log_date: "2026-11-30",
+    meal_type: "lunch",
+  });
+  assert.equal(insMealErr, null);
+  await assertModuleIsolation({
+    label: "Nutrition meal_logs",
+    table: "meal_logs",
+    rowId: mealAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      log_date: "2026-11-30",
+      meal_type: "dinner",
+    },
+    updatePatch: { notes: "Tampered meal" },
+  });
 
-  const { data: bDeletesA } = await clientB
-    .from("workout_sessions")
-    .delete()
-    .eq("id", sessAId)
-    .select();
-  assert.equal(bDeletesA?.length ?? 0, 0);
+  // 6. Saved meals & recipes (`saved_meals`)
+  const savedMealAId = crypto.randomUUID();
+  const { error: insSavedMealErr } = await clientA.from("saved_meals").insert({
+    id: savedMealAId,
+    user_id: uA.user.id,
+    name: "Private A Shake",
+  });
+  assert.equal(insSavedMealErr, null);
+  await assertModuleIsolation({
+    label: "Saved meals",
+    table: "saved_meals",
+    rowId: savedMealAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      name: "Spoofed Recipe",
+    },
+    updatePatch: { name: "Tampered Recipe" },
+  });
 
-  // User B tries to link User A's private routine ID onto User B's workout_session
-  const { error: crossFkErr } = await clientB.from("workout_sessions").insert({
+  // 7. Water logs (`water_logs`)
+  const waterAId = crypto.randomUUID();
+  const { error: insWaterErr } = await clientA.from("water_logs").insert({
+    id: waterAId,
+    user_id: uA.user.id,
+    log_date: "2026-11-30",
+    amount_ml: 500,
+  });
+  assert.equal(insWaterErr, null);
+  await assertModuleIsolation({
+    label: "Water logs",
+    table: "water_logs",
+    rowId: waterAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      log_date: "2026-11-30",
+      amount_ml: 250,
+    },
+    updatePatch: { amount_ml: 9999 },
+  });
+
+  // 8. Activity & steps (`activity_logs`, `daily_step_logs`)
+  const actAId = crypto.randomUUID();
+  const stepsAId = crypto.randomUUID();
+  const { error: insActErr } = await clientA.from("activity_logs").insert({
+    id: actAId,
+    user_id: uA.user.id,
+    activity_type: "running",
+    activity_date: "2026-11-30",
+    duration_minutes: 30,
+    estimated_calories_burned: 300,
+  });
+  assert.equal(insActErr, null);
+  await assertModuleIsolation({
+    label: "Activity logs",
+    table: "activity_logs",
+    rowId: actAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      activity_type: "running",
+      activity_date: "2026-11-30",
+      duration_minutes: 10,
+      estimated_calories_burned: 100,
+    },
+    updatePatch: { duration_minutes: 999 },
+  });
+  const { error: insStepsErr } = await clientA.from("daily_step_logs").insert({
+    id: stepsAId,
+    user_id: uA.user.id,
+    log_date: "2026-11-30",
+    total_steps: 9000,
+  });
+  assert.equal(insStepsErr, null);
+  await assertModuleIsolation({
+    label: "Daily step logs",
+    table: "daily_step_logs",
+    rowId: stepsAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      log_date: "2026-12-01",
+      total_steps: 5000,
+    },
+    updatePatch: { total_steps: 1 },
+  });
+
+  // 9. Weight logs (`weight_logs`)
+  const weightAId = crypto.randomUUID();
+  const { error: insWeightErr } = await clientA.from("weight_logs").insert({
+    id: weightAId,
+    user_id: uA.user.id,
+    weight: 75.5,
+    unit: "kg",
+    recorded_at: "2026-11-30",
+  });
+  assert.equal(insWeightErr, null);
+  await assertModuleIsolation({
+    label: "Weight logs",
+    table: "weight_logs",
+    rowId: weightAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      weight: 99,
+      unit: "kg",
+      recorded_at: "2026-11-30",
+    },
+    updatePatch: { weight: 200 },
+  });
+
+  // 10. Body measurements (`body_measurements`)
+  const measAId = crypto.randomUUID();
+  const { error: insMeasErr } = await clientA.from("body_measurements").insert({
+    id: measAId,
+    user_id: uA.user.id,
+    measurement_type: "waist",
+    value: 80,
+    unit: "cm",
+    recorded_at: "2026-11-30",
+  });
+  assert.equal(insMeasErr, null);
+  await assertModuleIsolation({
+    label: "Body measurements",
+    table: "body_measurements",
+    rowId: measAId,
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+      measurement_type: "waist",
+      value: 95,
+      unit: "cm",
+      recorded_at: "2026-11-30",
+    },
+    updatePatch: { value: 120 },
+  });
+
+  // 11. User preferences (`user_preferences`)
+  await assertModuleIsolation({
+    label: "User preferences",
+    table: "user_preferences",
+    rowId: uA.user.id,
+    idColumn: "user_id",
+    spoofedInsertPayload: {
+      id: crypto.randomUUID(),
+      user_id: uA.user.id,
+    },
+    updatePatch: { weight_unit: "lb" },
+  });
+
+  // Cross-tenant FK linking attempts (must be blocked by hardened WITH CHECK policies)
+  const { error: crossSessRoutineErr } = await clientB.from("workout_sessions").insert({
     id: crypto.randomUUID(),
     user_id: uB.user.id,
     name: "Cross-tenant FK Attempt",
     started_at: new Date().toISOString(),
     warmup_routine_id: routineAId,
   });
-  assert.ok(crossFkErr, "RLS WITH CHECK must block linking another user's private routine");
+  assert.ok(crossSessRoutineErr, "RLS WITH CHECK must block linking another user's private routine on session");
+
+  const { error: crossPlanRoutineErr } = await clientB.from("workout_plans").insert({
+    id: crypto.randomUUID(),
+    user_id: uB.user.id,
+    name: "Cross-tenant Plan FK Attempt",
+    warmup_routine_id: routineAId,
+  });
+  assert.ok(crossPlanRoutineErr, "RLS WITH CHECK must block linking another user's private routine on plan");
+
+  const mealBId = crypto.randomUUID();
+  await clientB.from("meal_logs").insert({
+    id: mealBId,
+    user_id: uB.user.id,
+    log_date: "2026-11-30",
+    meal_type: "snack",
+  });
+  const { error: crossFoodFkErr } = await clientB.from("meal_log_items").insert({
+    id: crypto.randomUUID(),
+    meal_log_id: mealBId,
+    user_id: uB.user.id,
+    food_item_id: foodAId,
+    food_name_snapshot: "Cross-tenant Food",
+    quantity: 1,
+    serving_unit: "serving",
+    calories_snapshot: 100,
+    protein_snapshot: 10,
+    carbohydrates_snapshot: 10,
+    fat_snapshot: 2,
+  });
+  assert.ok(crossFoodFkErr, "RLS WITH CHECK must block linking another user's custom food_item_id");
 
   // Clean up test accounts
   await admin.auth.admin.deleteUser(uA.user.id);
