@@ -6,10 +6,17 @@ import confetti from "canvas-confetti";
 import { useWorkoutStore } from "@/stores/useWorkoutStore";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
-import { calculateProgression, ProgressionSuggestion } from "@/lib/progression/engine";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
+import {
+  calculateProgression,
+  getLatestCompletedWorkingSets,
+  isWorkingSetType,
+  ProgressionSuggestion,
+} from "@/lib/progression/engine";
 import { calculateVolume } from "@/lib/calculations/strength";
 import { formatDuration, cn } from "@/lib/utils";
-import { SetType, PersonalRecordItem, MuscleGroup } from "@/types";
+import { SetType, SetLogItem, SessionExerciseItem, PersonalRecordItem, MuscleGroup } from "@/types";
 import { PastelCard, PastelBadge, PageHeader } from "@/components/ui/DesignSystem";
 import {
   Play,
@@ -24,7 +31,7 @@ import {
   Dumbbell,
   Flame,
   Pause,
-  Search,
+  Sun,
 } from "lucide-react";
 
 interface CompletionSummary {
@@ -40,11 +47,12 @@ export default function WorkoutsPage() {
   const {
     activeSession,
     startWorkout,
+    pauseWorkout,
+    resumeWorkout,
     updateSessionMeta,
     finishWorkout,
     discardWorkout,
     elapsedSeconds,
-    tickElapsed,
     restTimer,
     pauseRestTimer,
     resumeRestTimer,
@@ -59,7 +67,13 @@ export default function WorkoutsPage() {
   } = useWorkoutStore();
 
   const { exercises } = useExerciseStore();
-  const { addCompletedSession, getPreviousPerformance } = useHistoryStore();
+  const { sessions, addCompletedSession } = useHistoryStore();
+  const { preferences, updatePreferences } = usePreferencesStore();
+  const wakeLockSupported =
+    typeof navigator !== "undefined" &&
+    "wakeLock" in navigator &&
+    typeof (navigator as unknown as { wakeLock?: { request?: unknown } }).wakeLock
+      ?.request === "function";
 
   const [mounted, setMounted] = useState(false);
   const [isAddExerciseOpen, setIsAddExerciseOpen] = useState(false);
@@ -73,14 +87,6 @@ export default function WorkoutsPage() {
   useEffect(() => {
     setMounted(true);
   }, []);
-
-  useEffect(() => {
-    if (!activeSession) return;
-    const interval = setInterval(() => {
-      tickElapsed();
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [activeSession, tickElapsed]);
 
   if (!mounted) return null;
 
@@ -226,10 +232,17 @@ export default function WorkoutsPage() {
             aria-label="Workout Name"
             className="w-full min-h-[40px] text-lg sm:text-xl font-heading font-extrabold text-[#142746] bg-transparent border-b border-transparent hover:border-[#142746]/40 focus:border-[#142746] focus:outline-none transition-colors"
           />
-          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#142746]/65 capitalize">
-            <RefreshCw className="w-3 h-3" />
-            {syncStatus}
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#142746]/65 capitalize">
+              <RefreshCw className="w-3 h-3" />
+              {syncStatus}
+            </span>
+            {activeSession.status === "paused" && (
+              <span className="px-2 py-0.5 rounded-full bg-[#F8C3B5] border border-[#142746] text-[10px] font-extrabold text-[#142746] uppercase">
+                Paused
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Live Metrics & Controls */}
@@ -256,6 +269,49 @@ export default function WorkoutsPage() {
               </span>
             </div>
           </div>
+
+          {activeSession.status === "paused" ? (
+            <button
+              type="button"
+              onClick={resumeWorkout}
+              className="neo-btn min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#BDF7B6] hover:bg-[#a9f0a1] text-[#142746] font-heading text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              title="Resume Workout Timer"
+            >
+              <Play className="w-3.5 h-3.5 fill-[#142746]" />
+              <span>Resume</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={pauseWorkout}
+              className="neo-btn min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white hover:bg-[#F2FA91] text-[#142746] font-heading text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              title="Pause Workout Timer"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span>Pause</span>
+            </button>
+          )}
+
+          {wakeLockSupported && (
+            <button
+              type="button"
+              onClick={() =>
+                updatePreferences({ keepScreenAwake: !preferences.keepScreenAwake })
+              }
+              className={cn(
+                "neo-btn min-h-[44px] px-3 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer",
+                preferences.keepScreenAwake
+                  ? "bg-[#BDF7B6] text-[#142746]"
+                  : "bg-white text-[#142746]/70"
+              )}
+              title="Toggle Keep Screen Awake (Screen Wake Lock)"
+            >
+              <Sun className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">
+                {preferences.keepScreenAwake ? "Awake On" : "Awake Off"}
+              </span>
+            </button>
+          )}
 
           <button
             onClick={handleFinishSession}
@@ -343,8 +399,93 @@ export default function WorkoutsPage() {
         {activeSession.exercises.map((sessionEx, exIdx) => {
           const exMeta =
             exercises.find((ex) => ex.id === sessionEx.exerciseId) || sessionEx.exercise;
+          const resolvedConfig = resolveExerciseConfig({
+            exercise: exMeta,
+            sessionExercise: sessionEx,
+            preferences,
+          });
+          const previousWorkingSets = getLatestCompletedWorkingSets(
+            sessions,
+            sessionEx.exerciseId
+          );
           const isHighlighted = activeExerciseId === sessionEx.id;
           const completedInEx = sessionEx.sets.filter((s) => s.isCompleted).length;
+
+          function getSetDisplayTargets(setLog: SetLogItem, workingSetIdx: number) {
+            if (setLog.setType === "warmup") {
+              return {
+                prevLabel: null,
+                targetLabel: "Warmup",
+                targetRepsNum: setLog.targetReps ?? null,
+                reasonType: null as ProgressionSuggestion["reasonType"] | null,
+                explanation: "Warm-up set (excluded from working-set progression)",
+              };
+            }
+            if (setLog.setType === "drop") {
+              return {
+                prevLabel: null,
+                targetLabel: setLog.targetReps
+                  ? `${setLog.targetWeight && setLog.targetWeight > 0 ? `${setLog.targetWeight} kg × ` : ""}${setLog.targetReps} reps`
+                  : "Drop Set",
+                targetRepsNum: setLog.targetReps ?? null,
+                reasonType: null as ProgressionSuggestion["reasonType"] | null,
+                explanation: "Drop set (excluded from working-set progression)",
+              };
+            }
+
+            // Use persisted snapshot if available (never drifts on refresh!)
+            let prevWeight = setLog.previousWeight;
+            let prevReps = setLog.previousReps;
+            let targetWeight = setLog.targetWeight;
+            let targetReps = setLog.targetReps;
+            let reasonType = setLog.progressionReason ?? null;
+            let explanation = "";
+
+            if (targetReps === undefined || targetReps === null) {
+              const fallbackPrev = previousWorkingSets[workingSetIdx];
+              const calc = calculateProgression({
+                exerciseId: sessionEx.exerciseId,
+                setNumber: workingSetIdx + 1,
+                minReps: resolvedConfig.minReps,
+                maxReps: resolvedConfig.maxReps,
+                increment: resolvedConfig.progressionIncrement,
+                previousWeight: fallbackPrev?.weight ?? setLog.weight,
+                previousReps: fallbackPrev?.reps ?? null,
+                progressionEnabled: preferences.progressionSuggestionsEnabled,
+              });
+              prevWeight = prevWeight ?? fallbackPrev?.weight ?? null;
+              prevReps = prevReps ?? fallbackPrev?.reps ?? null;
+              targetWeight = calc.targetWeight;
+              targetReps = calc.targetReps;
+              reasonType = calc.reasonType;
+              explanation = calc.explanation;
+            }
+
+            const prevLabel =
+              prevReps !== null && prevReps !== undefined && prevReps > 0
+                ? prevWeight && prevWeight > 0
+                  ? `${prevWeight} kg × ${prevReps} reps`
+                  : `${prevReps} reps`
+                : null;
+
+            const targetLabel =
+              targetReps !== null && targetReps !== undefined
+                ? targetWeight && targetWeight > 0
+                  ? `${targetWeight} kg × ${targetReps} reps`
+                  : `${targetReps} reps`
+                : "—";
+
+            return {
+              prevLabel,
+              targetLabel,
+              targetRepsNum: targetReps ?? null,
+              reasonType,
+              explanation,
+            };
+          }
+
+          let workingCounterDesktop = 0;
+          let workingCounterMobile = 0;
 
           return (
             <PastelCard
@@ -398,7 +539,11 @@ export default function WorkoutsPage() {
                       <span>•</span>
                       <span className="inline-flex items-center gap-1">
                         <Timer className="w-3.5 h-3.5 text-[#142746]" />
-                        {sessionEx.restDuration || exMeta?.defaultRestDuration || 90}s rest
+                        {resolvedConfig.restDuration}s rest
+                      </span>
+                      <span>•</span>
+                      <span>
+                        +{resolvedConfig.progressionIncrement}kg step • {resolvedConfig.minReps}–{resolvedConfig.maxReps} reps
                       </span>
                       <span>•</span>
                       <span className="font-bold text-[#142746]">
@@ -436,21 +581,10 @@ export default function WorkoutsPage() {
                   </thead>
                   <tbody className="divide-y divide-[#142746]/10">
                     {sessionEx.sets.map((setLog) => {
-                      const prevPerformance = getPreviousPerformance(
-                        sessionEx.exerciseId,
-                        setLog.setNumber,
-                        activeSession.planDayId
-                      );
-                      const progression: ProgressionSuggestion = calculateProgression({
-                        exerciseId: sessionEx.exerciseId,
-                        setNumber: setLog.setNumber,
-                        minReps: 8,
-                        maxReps: 12,
-                        increment: exMeta?.progressionIncrement || 2.5,
-                        previousWeight: prevPerformance?.previousWeight,
-                        previousReps: prevPerformance?.previousReps,
-                        progressionEnabled: true,
-                      });
+                      const workingIdx = isWorkingSetType(setLog.setType)
+                        ? workingCounterDesktop++
+                        : -1;
+                      const display = getSetDisplayTargets(setLog, Math.max(0, workingIdx));
                       const isCompleted = setLog.isCompleted;
 
                       return (
@@ -487,37 +621,33 @@ export default function WorkoutsPage() {
                             </select>
                           </td>
 
-                          <td className="py-2.5 px-2 text-[#142746]/80 font-semibold">
-                            {prevPerformance ? (
-                              <span>
-                                {prevPerformance.previousWeight} kg × {prevPerformance.previousReps}
-                              </span>
+                          <td className="py-2.5 px-2 text-[#8993A5] font-medium">
+                            {display.prevLabel ? (
+                              <span>{display.prevLabel}</span>
                             ) : (
-                              <span className="text-[#8993A5]">—</span>
+                              <span>—</span>
                             )}
                           </td>
 
                           <td className="py-2.5 px-2">
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-bold text-[#142746]">
-                                {progression.targetWeight > 0
-                                  ? `${progression.targetWeight} kg × ${progression.targetReps}`
-                                  : `${progression.targetReps} reps`}
+                              <span className="font-extrabold text-[#142746]">
+                                {display.targetLabel}
                               </span>
-                              {progression.reasonType === "WEIGHT_INCREASE" && (
+                              {display.reasonType === "WEIGHT_INCREASE" && (
                                 <span
                                   className="text-[10px] px-2 py-0.5 rounded-full bg-[#E9FF91] border border-[#142746] font-bold"
-                                  title={progression.explanation}
+                                  title={display.explanation}
                                 >
                                   +Weight
                                 </span>
                               )}
-                              {progression.reasonType === "REP_PROGRESSION" && (
+                              {display.reasonType === "REP_PROGRESSION" && (
                                 <span
                                   className="text-[10px] px-2 py-0.5 rounded-full bg-[#BDF7B6] border border-[#142746] font-bold"
-                                  title={progression.explanation}
+                                  title={display.explanation}
                                 >
-                                  +1 Rep
+                                  +2 Reps
                                 </span>
                               )}
                             </div>
@@ -634,21 +764,10 @@ export default function WorkoutsPage() {
               {/* Mobile & Tablet Card Set View (Touch-friendly) */}
               <div className="lg:hidden space-y-3">
                 {sessionEx.sets.map((setLog) => {
-                  const prevPerformance = getPreviousPerformance(
-                    sessionEx.exerciseId,
-                    setLog.setNumber,
-                    activeSession.planDayId
-                  );
-                  const progression = calculateProgression({
-                    exerciseId: sessionEx.exerciseId,
-                    setNumber: setLog.setNumber,
-                    minReps: 8,
-                    maxReps: 12,
-                    increment: exMeta?.progressionIncrement || 2.5,
-                    previousWeight: prevPerformance?.previousWeight,
-                    previousReps: prevPerformance?.previousReps,
-                    progressionEnabled: true,
-                  });
+                  const workingIdx = isWorkingSetType(setLog.setType)
+                    ? workingCounterMobile++
+                    : -1;
+                  const display = getSetDisplayTargets(setLog, Math.max(0, workingIdx));
                   const isCompleted = setLog.isCompleted;
 
                   return (
@@ -685,22 +804,28 @@ export default function WorkoutsPage() {
                             <option value="failure">Failure</option>
                           </select>
                           <div className="text-xs text-[#8993A5] font-medium flex flex-wrap items-center gap-x-2">
-                            {prevPerformance && (
+                            {display.prevLabel && (
                               <span>
-                                Prev:{" "}
-                                <strong className="text-[#142746]">
-                                  {prevPerformance.previousWeight}kg × {prevPerformance.previousReps}
-                                </strong>
+                                Prev: <span>{display.prevLabel}</span>
                               </span>
                             )}
                             <span>
+                              {display.prevLabel ? "→ " : ""}
                               Target:{" "}
                               <strong className="text-[#142746]">
-                                {progression.targetWeight > 0
-                                  ? `${progression.targetWeight}kg × ${progression.targetReps}`
-                                  : `${progression.targetReps} reps`}
+                                {display.targetLabel}
                               </strong>
                             </span>
+                            {display.reasonType === "WEIGHT_INCREASE" && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#E9FF91] border border-[#142746] text-[#142746] font-bold">
+                                +Weight
+                              </span>
+                            )}
+                            {display.reasonType === "REP_PROGRESSION" && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#BDF7B6] border border-[#142746] text-[#142746] font-bold">
+                                +2 Reps
+                              </span>
+                            )}
                           </div>
                         </div>
 

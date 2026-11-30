@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { usePlanStore } from "@/stores/usePlanStore";
 import { useBodyStore } from "@/stores/useBodyStore";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
 import { useDashboardUser } from "@/components/common/UserContext";
 import { WorkoutSessionItem, SessionExerciseItem } from "@/types";
 import {
@@ -32,17 +33,37 @@ export default function SettingsPage() {
   const { exercises, addExercise } = useExerciseStore();
   const { plans } = usePlanStore();
   const { weightLogs, bodyMeasurements } = useBodyStore();
+  const { preferences, updatePreferences } = usePreferencesStore();
 
   const [displayName, setDisplayName] = useState(authName);
-  const [weightUnit, setWeightUnit] = useState<"kg" | "lb">("kg");
-  const [defaultRest, setDefaultRest] = useState(90);
-  const [defaultMinReps, setDefaultMinReps] = useState(8);
-  const [defaultMaxReps, setDefaultMaxReps] = useState(12);
-  const [defaultIncrement, setDefaultIncrement] = useState(2.5);
-  const [progressionSuggestions, setProgressionSuggestions] = useState(true);
-  const [timerSound, setTimerSound] = useState(true);
-  const [timerVibrate, setTimerVibrate] = useState(true);
+  const [weightUnit, setWeightUnit] = useState<"kg" | "lb">(preferences.weightUnit);
+  const [defaultRest, setDefaultRest] = useState(preferences.defaultRestDuration);
+  const [defaultMinReps, setDefaultMinReps] = useState(preferences.defaultRepRangeMin);
+  const [defaultMaxReps, setDefaultMaxReps] = useState(preferences.defaultRepRangeMax);
+  const [defaultIncrement, setDefaultIncrement] = useState(preferences.defaultProgressionIncrement);
+  const [progressionSuggestions, setProgressionSuggestions] = useState(
+    preferences.progressionSuggestionsEnabled
+  );
+  const [timerSound, setTimerSound] = useState(preferences.timerSoundEnabled);
+  const [timerVibrate, setTimerVibrate] = useState(preferences.timerVibrateEnabled);
+  const [browserNotifications, setBrowserNotifications] = useState(
+    preferences.browserNotificationsEnabled
+  );
+  const [keepScreenAwake, setKeepScreenAwake] = useState(Boolean(preferences.keepScreenAwake));
   const [savedSuccess, setSavedSuccess] = useState(false);
+
+  useEffect(() => {
+    setWeightUnit(preferences.weightUnit);
+    setDefaultRest(preferences.defaultRestDuration);
+    setDefaultMinReps(preferences.defaultRepRangeMin);
+    setDefaultMaxReps(preferences.defaultRepRangeMax);
+    setDefaultIncrement(preferences.defaultProgressionIncrement);
+    setProgressionSuggestions(preferences.progressionSuggestionsEnabled);
+    setTimerSound(preferences.timerSoundEnabled);
+    setTimerVibrate(preferences.timerVibrateEnabled);
+    setBrowserNotifications(preferences.browserNotificationsEnabled);
+    setKeepScreenAwake(Boolean(preferences.keepScreenAwake));
+  }, [preferences]);
 
   const [csvPreview, setCsvPreview] = useState<{
     headers: string[];
@@ -50,8 +71,31 @@ export default function SettingsPage() {
   } | null>(null);
   const [importStatus, setImportStatus] = useState<string | null>(null);
 
-  function handleSavePreferences(e: React.FormEvent) {
+  async function handleSavePreferences(e: React.FormEvent) {
     e.preventDefault();
+    let allowBrowserNotif = browserNotifications;
+    if (allowBrowserNotif && typeof window !== "undefined" && "Notification" in window) {
+      if (Notification.permission === "default") {
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") allowBrowserNotif = false;
+      } else if (Notification.permission === "denied") {
+        allowBrowserNotif = false;
+      }
+      setBrowserNotifications(allowBrowserNotif);
+    }
+
+    updatePreferences({
+      weightUnit,
+      defaultRestDuration: Math.max(15, Number(defaultRest) || 90),
+      defaultRepRangeMin: Math.max(1, Number(defaultMinReps) || 8),
+      defaultRepRangeMax: Math.max(Number(defaultMinReps) || 1, Number(defaultMaxReps) || 12),
+      defaultProgressionIncrement: Math.max(0.5, Number(defaultIncrement) || 2.5),
+      progressionSuggestionsEnabled: progressionSuggestions,
+      timerSoundEnabled: timerSound,
+      timerVibrateEnabled: timerVibrate,
+      browserNotificationsEnabled: allowBrowserNotif,
+      keepScreenAwake,
+    });
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3000);
   }
@@ -363,6 +407,40 @@ export default function SettingsPage() {
                 type="checkbox"
                 checked={timerVibrate}
                 onChange={(e) => setTimerVibrate(e.target.checked)}
+                className="w-5 h-5 shrink-0 rounded border-[#142746] cursor-pointer accent-[#142746]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#142746]/10">
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#142746]">
+                  Browser Rest Complete Notifications
+                </div>
+                <span className="text-xs text-[#8993A5]">
+                  Show a desktop/mobile notification when rest ends while tabbed away.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={browserNotifications}
+                onChange={(e) => setBrowserNotifications(e.target.checked)}
+                className="w-5 h-5 shrink-0 rounded border-[#142746] cursor-pointer accent-[#142746]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#142746]/10">
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#142746]">
+                  Keep Screen Awake During Workouts (Wake Lock)
+                </div>
+                <span className="text-xs text-[#8993A5]">
+                  Prevent your screen from dimming or locking while a live workout is active.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={keepScreenAwake}
+                onChange={(e) => setKeepScreenAwake(e.target.checked)}
                 className="w-5 h-5 shrink-0 rounded border-[#142746] cursor-pointer accent-[#142746]"
               />
             </div>

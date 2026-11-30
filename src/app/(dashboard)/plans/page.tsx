@@ -5,7 +5,14 @@ import { useRouter } from "next/navigation";
 import { usePlanStore } from "@/stores/usePlanStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
 import { useWorkoutStore } from "@/stores/useWorkoutStore";
-import { PlanDayItem, SessionExerciseItem, SetLogItem, SetType } from "@/types";
+import { useHistoryStore } from "@/stores/useHistoryStore";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
+import {
+  buildInitialExerciseSets,
+  getLatestCompletedWorkingSets,
+} from "@/lib/progression/engine";
+import { PlanDayItem, SessionExerciseItem, SetType } from "@/types";
 import { Plus, Copy, Trash2, CheckCircle2, Play } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PlanExerciseRow } from "@/components/plans/PlanExerciseRow";
@@ -39,6 +46,8 @@ export default function PlansPage() {
 
   const { exercises } = useExerciseStore();
   const { startWorkout } = useWorkoutStore();
+  const { sessions } = useHistoryStore();
+  const preferences = usePreferencesStore((s) => s.preferences);
 
   const [selectedPlanId, setSelectedPlanId] = useState<string>(plans[0]?.id || "");
   const [selectedDayId, setSelectedDayId] = useState<string>(plans[0]?.days[0]?.id || "");
@@ -73,12 +82,13 @@ export default function PlansPage() {
     if (!currentPlan || !currentDay || !activeSelectedExerciseId) return;
 
     const exMeta = exercises.find((ex) => ex.id === activeSelectedExerciseId);
+    const resolved = resolveExerciseConfig({ exercise: exMeta, preferences });
     addExerciseToDay(currentPlan.id, currentDay.id, activeSelectedExerciseId, {
       targetSets: options.targetSets,
-      minReps: options.minReps,
-      maxReps: options.maxReps,
-      restDuration: options.restDuration || exMeta?.defaultRestDuration || 90,
-      progressionIncrement: exMeta?.progressionIncrement || 2.5,
+      minReps: options.minReps || resolved.minReps,
+      maxReps: options.maxReps || resolved.maxReps,
+      restDuration: options.restDuration || resolved.restDuration,
+      progressionIncrement: resolved.progressionIncrement,
       setType: options.setType,
       warmupSets: options.warmupSets,
       dropSets: options.dropSets,
@@ -93,6 +103,11 @@ export default function PlansPage() {
 
     const sessionExercises: SessionExerciseItem[] = day.exercises.map((pe, exIdx) => {
       const exMeta = exercises.find((ex) => ex.id === pe.exerciseId);
+      const resolved = resolveExerciseConfig({
+        exercise: exMeta,
+        planExercise: pe,
+        preferences,
+      });
       const sessionExerciseId = crypto.randomUUID();
       const baseSetType: SetType = pe.setType || "normal";
       const warmupCount = baseSetType === "warmup" ? 0 : (pe.warmupSets || 0);
@@ -103,29 +118,6 @@ export default function PlansPage() {
           ? Math.max(1, pe.dropSets || 1)
           : pe.dropSets || 0;
 
-      const sets: SetLogItem[] = [];
-      let setCounter = 1;
-
-      // 1. Prep warmup sets
-      for (let w = 0; w < warmupCount; w++) {
-        const warmupWeight =
-          pe.defaultWeight > 0 ? Math.round((pe.defaultWeight * 0.6) / 2.5) * 2.5 : 0;
-        sets.push({
-          id: crypto.randomUUID(),
-          sessionExerciseId,
-          sessionId: "",
-          exerciseId: pe.exerciseId,
-          setNumber: setCounter++,
-          setType: "warmup",
-          weight: warmupWeight,
-          reps: pe.minReps || 8,
-          targetWeight: warmupWeight,
-          targetReps: pe.minReps || 8,
-          isCompleted: false,
-        });
-      }
-
-      // 2. Main prescribed sets
       const mainSetType: SetType =
         baseSetType === "warmup"
           ? "warmup"
@@ -133,50 +125,34 @@ export default function PlansPage() {
           ? "failure"
           : "normal";
 
-      for (let s = 0; s < pe.targetSets; s++) {
-        sets.push({
-          id: crypto.randomUUID(),
-          sessionExerciseId,
-          sessionId: "",
-          exerciseId: pe.exerciseId,
-          setNumber: setCounter++,
-          setType: mainSetType,
-          weight: pe.defaultWeight || 0,
-          reps: pe.minReps || 8,
-          targetWeight: pe.defaultWeight || 0,
-          targetReps: pe.maxReps || 12,
-          isCompleted: false,
-        });
-      }
+      const previousWorkingSets = getLatestCompletedWorkingSets(sessions, pe.exerciseId);
 
-      // 3. Drop sets at end
-      for (let d = 0; d < dropCount; d++) {
-        const dropWeight =
-          pe.defaultWeight > 0
-            ? Math.max(0, Math.round((pe.defaultWeight * 0.75) / 2.5) * 2.5)
-            : 0;
-        sets.push({
-          id: crypto.randomUUID(),
-          sessionExerciseId,
-          sessionId: "",
-          exerciseId: pe.exerciseId,
-          setNumber: setCounter++,
-          setType: "drop",
-          weight: dropWeight,
-          reps: pe.maxReps || 12,
-          targetWeight: dropWeight,
-          targetReps: pe.maxReps || 12,
-          isCompleted: false,
-        });
-      }
+      const sets = buildInitialExerciseSets({
+        sessionExerciseId,
+        sessionId: "",
+        exerciseId: pe.exerciseId,
+        workingSetCount: pe.targetSets,
+        workingSetType: mainSetType,
+        warmupCount,
+        dropCount,
+        defaultWeight: pe.defaultWeight || 0,
+        minReps: resolved.minReps,
+        maxReps: resolved.maxReps,
+        increment: resolved.progressionIncrement,
+        progressionEnabled: preferences.progressionSuggestionsEnabled && pe.progressionEnabled,
+        previousWorkingSets,
+      });
 
       return {
         id: sessionExerciseId,
         sessionId: "",
         exerciseId: pe.exerciseId,
         orderInSession: exIdx + 1,
-        targetReps: pe.maxReps || 12,
-        restDuration: pe.restDuration || exMeta?.defaultRestDuration || 120,
+        targetReps: resolved.maxReps,
+        minReps: resolved.minReps,
+        maxReps: resolved.maxReps,
+        restDuration: resolved.restDuration,
+        progressionIncrement: resolved.progressionIncrement,
         supersetGroup: pe.supersetGroup || null,
         notes: pe.notes || null,
         isCompleted: false,

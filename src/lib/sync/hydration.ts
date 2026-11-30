@@ -1,16 +1,20 @@
 import { createClient } from "@/lib/supabase/client";
 import { usePlanStore } from "@/stores/usePlanStore";
-import { useWorkoutStore } from "@/stores/useWorkoutStore";
+import { useWorkoutStore, computeSessionElapsedMs } from "@/stores/useWorkoutStore";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { useBodyStore } from "@/stores/useBodyStore";
 import { useExerciseStore } from "@/stores/useExerciseStore";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
+import { flushOfflineSyncQueue } from "@/lib/sync/supabaseSync";
+import { loadActiveWorkoutOffline, saveActiveWorkoutOffline } from "@/lib/offline/db";
 import {
   WorkoutPlanItem,
   WorkoutSessionItem,
   WeightLogItem,
   BodyMeasurementItem,
   UserBodyProfile,
+  UserPreferences,
   PersonalRecordItem,
   Exercise,
   SessionExerciseItem,
@@ -26,17 +30,19 @@ interface HydrationResult {
 
 /**
  * Fetches all user data from Supabase PostgreSQL and hydrates the local Zustand stores.
- * This guarantees that when a user logs in or refreshes, their true cloud database records
- * become the authoritative state.
+ * Flushes any queued offline operations first when online.
  */
 export async function hydrateAllUserData(userId: string): Promise<HydrationResult> {
   if (!userId) return { success: false, error: "No userId provided" };
 
   try {
+    // 0. Flush any pending offline queue items before fetching fresh cloud state
+    await flushOfflineSyncQueue(userId);
+
     const supabase = createClient();
 
-    // 1. Fetch User Profile, Body Profile & Preferences in parallel
     const [
+      prefsRes,
       bodyProfileRes,
       weightLogsRes,
       measurementsRes,
@@ -45,6 +51,7 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
       prsRes,
       customExercisesRes,
     ] = await Promise.all([
+      supabase.from("user_preferences").select("*").eq("user_id", userId).maybeSingle(),
       supabase.from("user_body_profiles").select("*").eq("user_id", userId).maybeSingle(),
       supabase.from("weight_logs").select("*").eq("user_id", userId).order("recorded_at", { ascending: false }),
       supabase.from("body_measurements").select("*").eq("user_id", userId).order("recorded_at", { ascending: false }),
@@ -95,6 +102,10 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
           started_at,
           completed_at,
           duration_seconds,
+          is_paused,
+          accumulated_elapsed_ms,
+          current_segment_started_at,
+          paused_at,
           status,
           notes,
           total_volume,
@@ -103,6 +114,10 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
             id,
             exercise_id,
             order_in_session,
+            min_reps,
+            max_reps,
+            rest_duration,
+            progression_increment,
             notes,
             is_completed,
             superset_group,
@@ -128,18 +143,40 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
       supabase.from("exercises").select("*").eq("user_id", userId).eq("is_system", false),
     ]);
 
-    // --- HYDRATE BODY STORE ---
+    // --- 1. HYDRATE PREFERENCES STORE ---
+    if (prefsRes.data) {
+      const pr = prefsRes.data as Record<string, unknown>;
+      const parsedPrefs: UserPreferences = {
+        id: String(pr.id),
+        userId: String(pr.user_id),
+        weightUnit: (pr.weight_unit as UserPreferences["weightUnit"]) || "kg",
+        dateFormat: String(pr.date_format || "YYYY-MM-DD"),
+        timeZone: String(pr.time_zone || "UTC"),
+        defaultRestDuration: Number(pr.default_rest_duration) || 90,
+        defaultRepRangeMin: Number(pr.default_rep_range_min) || 8,
+        defaultRepRangeMax: Number(pr.default_rep_range_max) || 12,
+        defaultProgressionIncrement: Number(pr.default_progression_increment) || 2.5,
+        progressionSuggestionsEnabled: Boolean(pr.progression_suggestions_enabled ?? true),
+        timerSoundEnabled: Boolean(pr.timer_sound_enabled ?? true),
+        timerVibrateEnabled: Boolean(pr.timer_vibrate_enabled ?? true),
+        browserNotificationsEnabled: Boolean(pr.browser_notifications_enabled ?? false),
+        keepScreenAwake: Boolean(pr.keep_screen_awake ?? false),
+      };
+      usePreferencesStore.getState().setPreferences(parsedPrefs);
+    }
+
+    // --- 2. HYDRATE BODY STORE ---
     if (bodyProfileRes.data) {
-      const bp = bodyProfileRes.data;
+      const bp = bodyProfileRes.data as Record<string, unknown>;
       const parsedBodyProfile: UserBodyProfile = {
-        id: bp.id || `bp-${userId}`,
-        userId: bp.user_id,
+        id: String(bp.id || `bp-${userId}`),
+        userId: String(bp.user_id),
         height: bp.height ? Number(bp.height) : null,
-        heightUnit: bp.height_unit || "cm",
+        heightUnit: (bp.height_unit as UserBodyProfile["heightUnit"]) || "cm",
         startingWeight: bp.starting_weight ? Number(bp.starting_weight) : null,
         targetWeight: bp.target_weight ? Number(bp.target_weight) : null,
-        targetDate: bp.target_date || null,
-        goalType: bp.goal_type || "maintenance",
+        targetDate: (bp.target_date as string) || null,
+        goalType: (bp.goal_type as UserBodyProfile["goalType"]) || "maintenance",
       };
       useBodyStore.setState((state) => ({ ...state, userBodyProfile: parsedBodyProfile }));
     }
@@ -170,7 +207,7 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
       useBodyStore.setState((state) => ({ ...state, bodyMeasurements: parsedM }));
     }
 
-    // --- HYDRATE EXERCISES STORE ---
+    // --- 3. HYDRATE EXERCISES STORE ---
     if (customExercisesRes.data) {
       const custom: Exercise[] = customExercisesRes.data.map((ex: Record<string, unknown>) => ({
         id: String(ex.id),
@@ -181,8 +218,22 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
         secondaryMuscleGroups: (ex.secondary_muscle_groups as string[]) || [],
         equipment: ex.equipment as Exercise["equipment"],
         weightUnit: (ex.weight_unit as Exercise["weightUnit"]) || "kg",
-        defaultRestDuration: Number(ex.default_rest_duration) || 90,
-        progressionIncrement: Number(ex.progression_increment) || 2.5,
+        defaultRestDuration:
+          ex.default_rest_duration !== null && ex.default_rest_duration !== undefined
+            ? Number(ex.default_rest_duration)
+            : null,
+        progressionIncrement:
+          ex.progression_increment !== null && ex.progression_increment !== undefined
+            ? Number(ex.progression_increment)
+            : null,
+        defaultMinReps:
+          ex.default_min_reps !== null && ex.default_min_reps !== undefined
+            ? Number(ex.default_min_reps)
+            : null,
+        defaultMaxReps:
+          ex.default_max_reps !== null && ex.default_max_reps !== undefined
+            ? Number(ex.default_max_reps)
+            : null,
         description: (ex.description as string) || null,
         isSystem: false,
         isFavorite: Boolean(ex.is_favorite),
@@ -191,7 +242,6 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
         updatedAt: (ex.updated_at as string) || undefined,
       }));
 
-      // Combine with system defaults
       const systemIds = new Set(DEFAULT_SYSTEM_EXERCISES.map((s) => s.id));
       const filteredCustom = custom.filter((c) => !systemIds.has(c.id));
       useExerciseStore.setState((state) => ({
@@ -200,8 +250,8 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
       }));
     }
 
-    // --- HYDRATE WORKOUT PLANS STORE ---
-    if (plansRes.data && plansRes.data.length > 0) {
+    // --- 4. HYDRATE WORKOUT PLANS STORE ---
+    if (plansRes.data) {
       const parsedPlans: WorkoutPlanItem[] = plansRes.data.map((p: Record<string, unknown>) => {
         const rawDays = (p.plan_days as Record<string, unknown>[]) || [];
         const days: PlanDayItem[] = rawDays
@@ -255,68 +305,142 @@ export async function hydrateAllUserData(userId: string): Promise<HydrationResul
       usePlanStore.setState((state) => ({ ...state, plans: parsedPlans }));
     }
 
-    // --- HYDRATE SESSIONS & HISTORY STORE ---
+    // --- 5. HYDRATE WORKOUT SESSIONS (HISTORY + ACTIVE/PAUSED RECOVERY) ---
     if (sessionsRes.data) {
-      const parsedSessions: WorkoutSessionItem[] = sessionsRes.data.map((s: Record<string, unknown>) => {
-        const rawSEs = (s.session_exercises as Record<string, unknown>[]) || [];
-        const sessionExercises: SessionExerciseItem[] = rawSEs
-          .sort((a, b) => Number(a.order_in_session) - Number(b.order_in_session))
-          .map((se) => {
-            const rawSets = (se.set_logs as Record<string, unknown>[]) || [];
-            const sets: SetLogItem[] = rawSets
-              .sort((a, b) => Number(a.set_number) - Number(b.set_number))
-              .map((sl) => ({
-                id: String(sl.id),
-                sessionExerciseId: String(se.id),
+      const parsedSessions: WorkoutSessionItem[] = sessionsRes.data.map(
+        (s: Record<string, unknown>) => {
+          const rawSEs = (s.session_exercises as Record<string, unknown>[]) || [];
+          const sessionExercises: SessionExerciseItem[] = rawSEs
+            .sort((a, b) => Number(a.order_in_session) - Number(b.order_in_session))
+            .map((se) => {
+              const rawSets = (se.set_logs as Record<string, unknown>[]) || [];
+              const sets: SetLogItem[] = rawSets
+                .sort((a, b) => Number(a.set_number) - Number(b.set_number))
+                .map((sl) => ({
+                  id: String(sl.id),
+                  sessionExerciseId: String(se.id),
+                  sessionId: String(s.id),
+                  exerciseId: String(se.exercise_id),
+                  setNumber: Number(sl.set_number),
+                  setType: (sl.set_type as SetLogItem["setType"]) || "normal",
+                  weight: Number(sl.weight) || 0,
+                  reps: Number(sl.reps) || 0,
+                  isCompleted: Boolean(sl.is_completed),
+                  rpe: sl.rpe ? Number(sl.rpe) : null,
+                  previousWeight:
+                    sl.previous_weight !== null && sl.previous_weight !== undefined
+                      ? Number(sl.previous_weight)
+                      : null,
+                  previousReps:
+                    sl.previous_reps !== null && sl.previous_reps !== undefined
+                      ? Number(sl.previous_reps)
+                      : null,
+                  targetWeight:
+                    sl.target_weight !== null && sl.target_weight !== undefined
+                      ? Number(sl.target_weight)
+                      : null,
+                  targetReps:
+                    sl.target_reps !== null && sl.target_reps !== undefined
+                      ? Number(sl.target_reps)
+                      : null,
+                  notes: (sl.notes as string) || null,
+                }));
+
+              return {
+                id: String(se.id),
                 sessionId: String(s.id),
                 exerciseId: String(se.exercise_id),
-                setNumber: Number(sl.set_number),
-                setType: (sl.set_type as SetLogItem["setType"]) || "normal",
-                weight: Number(sl.weight) || 0,
-                reps: Number(sl.reps) || 0,
-                isCompleted: Boolean(sl.is_completed),
-                rpe: sl.rpe ? Number(sl.rpe) : null,
-                previousWeight: sl.previous_weight ? Number(sl.previous_weight) : null,
-                previousReps: sl.previous_reps ? Number(sl.previous_reps) : null,
-                targetWeight: sl.target_weight ? Number(sl.target_weight) : null,
-                targetReps: sl.target_reps ? Number(sl.target_reps) : null,
-                notes: (sl.notes as string) || null,
-              }));
+                orderInSession: Number(se.order_in_session),
+                minReps:
+                  se.min_reps !== null && se.min_reps !== undefined
+                    ? Number(se.min_reps)
+                    : null,
+                maxReps:
+                  se.max_reps !== null && se.max_reps !== undefined
+                    ? Number(se.max_reps)
+                    : null,
+                restDuration:
+                  se.rest_duration !== null && se.rest_duration !== undefined
+                    ? Number(se.rest_duration)
+                    : null,
+                progressionIncrement:
+                  se.progression_increment !== null && se.progression_increment !== undefined
+                    ? Number(se.progression_increment)
+                    : null,
+                notes: (se.notes as string) || null,
+                isCompleted: Boolean(se.is_completed),
+                supersetGroup: (se.superset_group as string) || null,
+                sets,
+              };
+            });
 
-            return {
-              id: String(se.id),
-              sessionId: String(s.id),
-              exerciseId: String(se.exercise_id),
-              orderInSession: Number(se.order_in_session),
-              notes: (se.notes as string) || null,
-              isCompleted: Boolean(se.is_completed),
-              supersetGroup: (se.superset_group as string) || null,
-              sets,
-            };
+          const isPaused = Boolean(s.is_paused);
+          const dbStatus = String(s.status || "completed");
+          const resolvedStatus: WorkoutSessionItem["status"] =
+            dbStatus === "active" && isPaused
+              ? "paused"
+              : (dbStatus as WorkoutSessionItem["status"]);
+
+          return {
+            id: String(s.id),
+            userId,
+            name: String(s.name),
+            planId: (s.plan_id as string) || null,
+            planDayId: (s.plan_day_id as string) || null,
+            phaseId: (s.phase_id as string) || null,
+            startedAt: String(s.started_at),
+            completedAt: (s.completed_at as string) || null,
+            durationSeconds: Number(s.duration_seconds) || 0,
+            accumulatedElapsedMs:
+              s.accumulated_elapsed_ms !== null && s.accumulated_elapsed_ms !== undefined
+                ? Number(s.accumulated_elapsed_ms)
+                : (Number(s.duration_seconds) || 0) * 1000,
+            currentSegmentStartedAt:
+              s.current_segment_started_at !== null && s.current_segment_started_at !== undefined
+                ? Number(s.current_segment_started_at)
+                : null,
+            pausedAt:
+              s.paused_at !== null && s.paused_at !== undefined ? Number(s.paused_at) : null,
+            isPaused,
+            status: resolvedStatus,
+            notes: (s.notes as string) || null,
+            totalVolume: Number(s.total_volume) || 0,
+            idempotencyKey: (s.idempotency_key as string) || null,
+            exercises: sessionExercises,
+          };
+        }
+      );
+
+      const completedHistory = parsedSessions.filter((s) => s.status === "completed");
+      useHistoryStore.setState((state) => ({ ...state, sessions: completedHistory }));
+
+      // Restore active/paused workout if present in local IndexedDB or cloud
+      const currentLocalActive = useWorkoutStore.getState().activeSession;
+      const offlineSaved = await loadActiveWorkoutOffline(userId);
+      const cloudActive = parsedSessions.find(
+        (s) => s.status === "active" || s.status === "paused"
+      );
+
+      if (!currentLocalActive) {
+        const restored = offlineSaved || cloudActive || null;
+        if (restored && !completedHistory.some((c) => c.id === restored.id)) {
+          useWorkoutStore.setState({
+            activeSession: restored,
+            elapsedSeconds: Math.floor(computeSessionElapsedMs(restored) / 1000),
           });
-
-        return {
-          id: String(s.id),
-          userId,
-          name: String(s.name),
-          planId: (s.plan_id as string) || null,
-          planDayId: (s.plan_day_id as string) || null,
-          phaseId: (s.phase_id as string) || null,
-          startedAt: String(s.started_at),
-          completedAt: (s.completed_at as string) || null,
-          durationSeconds: Number(s.duration_seconds) || 0,
-          status: (s.status as WorkoutSessionItem["status"]) || "completed",
-          notes: (s.notes as string) || null,
-          totalVolume: Number(s.total_volume) || 0,
-          idempotencyKey: (s.idempotency_key as string) || null,
-          exercises: sessionExercises,
-        };
-      });
-
-      useHistoryStore.setState((state) => ({ ...state, sessions: parsedSessions }));
+          void saveActiveWorkoutOffline(restored);
+        }
+      } else if (completedHistory.some((c) => c.id === currentLocalActive.id)) {
+        useWorkoutStore.setState({ activeSession: null, elapsedSeconds: 0 });
+      } else {
+        // Recompute elapsed time immediately on refresh
+        useWorkoutStore.setState({
+          elapsedSeconds: Math.floor(computeSessionElapsedMs(currentLocalActive) / 1000),
+        });
+      }
     }
 
-    // --- HYDRATE PERSONAL RECORDS STORE ---
+    // --- 6. HYDRATE PERSONAL RECORDS STORE ---
     if (prsRes.data) {
       const parsedPRs: PersonalRecordItem[] = prsRes.data.map((pr: Record<string, unknown>) => ({
         id: String(pr.id),

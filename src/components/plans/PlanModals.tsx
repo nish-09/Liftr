@@ -4,6 +4,8 @@ import { X, Search, Dumbbell, Flame, Layers, Zap, Sparkles } from "lucide-react"
 import { Exercise, MuscleGroup, SetType } from "@/types";
 import { PastelCard } from "@/components/ui/DesignSystem";
 import { cn } from "@/lib/utils";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
 
 export interface PlanExerciseAddOptions {
   setType: SetType;
@@ -198,15 +200,23 @@ export function AddPlanExerciseModal({
     }
   }, [filteredExercises, selectedExerciseId, onSelectExercise]);
 
+  const preferences = usePreferencesStore((s) => s.preferences);
+
   const selectedExercise = useMemo(() => {
     return exercises.find((ex) => ex.id === selectedExerciseId);
   }, [exercises, selectedExerciseId]);
 
   useEffect(() => {
     if (selectedExercise) {
-      setRestDuration(selectedExercise.defaultRestDuration || 90);
+      const resolved = resolveExerciseConfig({
+        exercise: selectedExercise,
+        preferences,
+      });
+      setRestDuration(resolved.restDuration);
+      setMinReps(resolved.minReps);
+      setMaxReps(resolved.maxReps);
     }
-  }, [selectedExercise]);
+  }, [selectedExercise, preferences]);
 
   function handleFormSubmit(e: React.FormEvent) {
     onSubmit(e, {

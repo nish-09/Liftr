@@ -3,6 +3,7 @@ import { useExerciseStore } from "@/stores/useExerciseStore";
 import { useHistoryStore } from "@/stores/useHistoryStore";
 import { usePlanStore } from "@/stores/usePlanStore";
 import { useWorkoutStore } from "@/stores/useWorkoutStore";
+import { usePreferencesStore, DEFAULT_USER_PREFERENCES } from "@/stores/usePreferencesStore";
 import { clearAllOfflineData } from "@/lib/offline/db";
 import { DEFAULT_SYSTEM_EXERCISES } from "@/lib/constants/defaultExercises";
 
@@ -14,6 +15,7 @@ const PERSISTED_STORE_KEYS = [
   "liftr-history-storage",
   "liftr-plans-storage",
   "liftr-workout-storage",
+  "liftr-preferences-storage",
 ];
 
 /**
@@ -43,6 +45,9 @@ export function clearAllUserBrowserData(): void {
         remainingSeconds: 0,
         totalSeconds: 0,
         isRunning: false,
+        endsAt: null,
+        remainingMsWhenPaused: null,
+        notifiedForEndsAt: null,
       },
     });
     useHistoryStore.setState({
@@ -68,6 +73,9 @@ export function clearAllUserBrowserData(): void {
       },
       weightLogs: [],
       bodyMeasurements: [],
+    });
+    usePreferencesStore.setState({
+      preferences: DEFAULT_USER_PREFERENCES,
     });
   } catch {
     // Ignore store reset errors

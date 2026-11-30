@@ -26,7 +26,7 @@ export type HeightUnit = "cm" | "ft_in";
 export type MeasurementUnit = "cm" | "in";
 export type SetType = "normal" | "warmup" | "drop" | "failure";
 export type GoalType = "gain" | "loss" | "maintenance";
-export type SessionStatus = "active" | "completed" | "discarded";
+export type SessionStatus = "active" | "paused" | "completed" | "discarded";
 
 export interface Exercise {
   id: string;
@@ -37,8 +37,10 @@ export interface Exercise {
   secondaryMuscleGroups: string[];
   equipment: Equipment;
   weightUnit: WeightUnit;
-  defaultRestDuration: number; // in seconds
-  progressionIncrement: number;
+  defaultRestDuration?: number | null; // in seconds; null = inherit global preference
+  progressionIncrement?: number | null; // null = inherit global preference
+  defaultMinReps?: number | null; // null = inherit global preference
+  defaultMaxReps?: number | null; // null = inherit global preference
   description?: string | null;
   isSystem: boolean;
   isFavorite: boolean;
@@ -62,6 +64,7 @@ export interface SetLogItem {
   previousReps?: number | null;
   targetWeight?: number | null;
   targetReps?: number | null;
+  progressionReason?: "FIRST_TIME" | "REP_PROGRESSION" | "WEIGHT_INCREASE" | "REPEAT_TARGET" | "DISABLED";
   notes?: string | null;
 }
 
@@ -71,6 +74,9 @@ export interface SessionExerciseItem {
   exerciseId: string;
   orderInSession: number;
   targetReps?: number | null;
+  minReps?: number | null;
+  maxReps?: number | null;
+  progressionIncrement?: number | null;
   restDuration?: number | null;
   supersetGroup?: string | null;
   notes?: string | null;
@@ -89,6 +95,10 @@ export interface WorkoutSessionItem {
   startedAt: string;
   completedAt?: string | null;
   durationSeconds: number;
+  accumulatedElapsedMs?: number;
+  currentSegmentStartedAt?: number | null;
+  pausedAt?: number | null;
+  isPaused?: boolean;
   status: SessionStatus;
   notes?: string | null;
   totalVolume: number;
@@ -192,6 +202,7 @@ export interface UserPreferences {
   timerSoundEnabled: boolean;
   timerVibrateEnabled: boolean;
   browserNotificationsEnabled: boolean;
+  keepScreenAwake?: boolean;
 }
 
 export interface PersonalRecordItem {

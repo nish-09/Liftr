@@ -6,6 +6,7 @@ import Header from "./Header";
 import MobileNav from "./MobileNav";
 import ContextualPanel from "./ContextualPanel";
 import FloatingRestTimer from "@/components/workout/FloatingRestTimer";
+import WorkoutLifecycleManager from "@/components/workout/WorkoutLifecycleManager";
 
 interface DashboardShellProps {
   userDisplayName?: string | null;
@@ -49,6 +50,7 @@ export default function DashboardShell({
         onCloseMobile={() => setContextPanelOpen(false)}
       />
 
+      <WorkoutLifecycleManager />
       <FloatingRestTimer />
       <MobileNav />
     </div>

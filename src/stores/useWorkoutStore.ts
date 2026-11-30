@@ -1,35 +1,152 @@
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
-import { getActiveClientUserId } from "@/lib/offline/db";
+import {
+  getActiveClientUserId,
+  saveActiveWorkoutOffline,
+  clearActiveWorkoutOffline,
+} from "@/lib/offline/db";
 import type { WorkoutSessionItem, SessionExerciseItem, SetLogItem, SetType } from "@/types";
 import { calculateVolume } from "@/lib/calculations/strength";
+import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
 import {
-  syncCompletedSessionToSupabase,
+  buildInitialExerciseSets,
+  calculateProgression,
+  getLatestCompletedWorkingSets,
+  isWorkingSetType,
+} from "@/lib/progression/engine";
+import { useExerciseStore } from "@/stores/useExerciseStore";
+import { useHistoryStore } from "@/stores/useHistoryStore";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import {
+  syncWorkoutSessionToSupabase,
   deleteWorkoutSessionFromSupabase,
+  deleteSessionExerciseFromSupabase,
+  deleteSetLogFromSupabase,
 } from "@/lib/sync/supabaseSync";
 
-interface RestTimerState {
+export interface RestTimerState {
   remainingSeconds: number;
   totalSeconds: number;
   isRunning: boolean;
+  endsAt: number | null;
+  remainingMsWhenPaused: number | null;
+  notifiedForEndsAt?: number | null;
   exerciseName?: string;
   setNumber?: number;
 }
 
+/**
+ * Pure timestamp-based elapsed time calculator for active/paused workouts.
+ * Never depends on interval callback counts.
+ */
+export function computeSessionElapsedMs(
+  session: WorkoutSessionItem | null,
+  now: number = Date.now()
+): number {
+  if (!session) return 0;
+  const base = Math.max(0, session.accumulatedElapsedMs ?? 0);
+
+  if (session.status === "paused" || session.isPaused) {
+    return base;
+  }
+
+  if (session.status === "completed" || session.status === "discarded") {
+    return base > 0 ? base : (session.durationSeconds || 0) * 1000;
+  }
+
+  // Active segment
+  const segmentStart =
+    session.currentSegmentStartedAt ??
+    (session.startedAt ? new Date(session.startedAt).getTime() : now);
+
+  return Math.max(0, base + Math.max(0, now - segmentStart));
+}
+
+/**
+ * Pure timestamp-based remaining time calculator for the rest timer.
+ */
+export function computeRestRemainingMs(
+  restTimer: RestTimerState,
+  now: number = Date.now()
+): number {
+  if (restTimer.isRunning && restTimer.endsAt) {
+    return Math.max(0, restTimer.endsAt - now);
+  }
+  if (!restTimer.isRunning && restTimer.remainingMsWhenPaused !== null) {
+    return Math.max(0, restTimer.remainingMsWhenPaused);
+  }
+  return Math.max(0, (restTimer.remainingSeconds || 0) * 1000);
+}
+
+function triggerRestCompletionAlert(exerciseName?: string) {
+  if (typeof window === "undefined") return;
+  const prefs = usePreferencesStore.getState().preferences;
+
+  if (prefs.timerVibrateEnabled) {
+    try {
+      if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+    } catch {
+      // Ignore vibration failure
+    }
+  }
+
+  if (prefs.timerSoundEnabled) {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setValueAtTime(1108.73, now + 0.14);
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.36);
+      }
+    } catch {
+      // Ignore audio policy blocks
+    }
+  }
+
+  if (
+    prefs.browserNotificationsEnabled &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ) {
+    try {
+      new Notification("Rest Complete — Liftr", {
+        body: exerciseName
+          ? `Ready for your next set of ${exerciseName}!`
+          : "Rest interval finished. Time for your next set!",
+        tag: "liftr-rest-timer",
+      });
+    } catch {
+      // Ignore notification errors
+    }
+  }
+}
+
 interface WorkoutStore {
-  // Active session
   activeSession: WorkoutSessionItem | null;
   syncStatus: "synced" | "pending" | "syncing" | "offline" | "error";
   elapsedSeconds: number;
-
-  // Rest Timer
   restTimer: RestTimerState;
 
-  // Actions
+  // Lifecycle & Timestamp Actions
   startWorkout: (session: Partial<WorkoutSessionItem> & { name: string }) => void;
+  pauseWorkout: () => void;
+  resumeWorkout: () => void;
   updateSessionMeta: (updates: Partial<WorkoutSessionItem>) => void;
   finishWorkout: () => WorkoutSessionItem | null;
   discardWorkout: () => void;
+  syncTimersNow: () => void;
   tickElapsed: () => void;
 
   // Exercise and Set logging
@@ -52,19 +169,32 @@ interface WorkoutStore {
   setSyncStatus: (status: "synced" | "pending" | "syncing" | "offline" | "error") => void;
 }
 
+const EMPTY_REST_TIMER: RestTimerState = {
+  remainingSeconds: 0,
+  totalSeconds: 0,
+  isRunning: false,
+  endsAt: null,
+  remainingMsWhenPaused: null,
+  notifiedForEndsAt: null,
+};
+
+function persistActiveLocallyAndCloud(session: WorkoutSessionItem, setSyncStatus: (s: WorkoutStore["syncStatus"]) => void) {
+  void saveActiveWorkoutOffline(session);
+  syncWorkoutSessionToSupabase(session)
+    .then((ok) => setSyncStatus(ok ? "synced" : "offline"))
+    .catch(() => setSyncStatus("offline"));
+}
+
 export const useWorkoutStore = create<WorkoutStore>()(
   persist(
     (set, get) => ({
       activeSession: null,
       syncStatus: "synced",
       elapsedSeconds: 0,
-      restTimer: {
-        remainingSeconds: 0,
-        totalSeconds: 0,
-        isRunning: false,
-      },
+      restTimer: EMPTY_REST_TIMER,
 
       startWorkout: (sessionData) => {
+        const now = Date.now();
         const id = sessionData.id || crypto.randomUUID();
         const newSession: WorkoutSessionItem = {
           id,
@@ -73,12 +203,16 @@ export const useWorkoutStore = create<WorkoutStore>()(
           planDayId: sessionData.planDayId || null,
           phaseId: sessionData.phaseId || null,
           name: sessionData.name || "Live Workout Session",
-          startedAt: sessionData.startedAt || new Date().toISOString(),
+          startedAt: sessionData.startedAt || new Date(now).toISOString(),
           durationSeconds: 0,
+          accumulatedElapsedMs: 0,
+          currentSegmentStartedAt: now,
+          pausedAt: null,
+          isPaused: false,
           status: "active",
           notes: sessionData.notes || "",
           totalVolume: 0,
-          idempotencyKey: `sess_${id}_${Date.now()}`,
+          idempotencyKey: `sess_${id}`,
           exercises: sessionData.exercises || [],
         };
 
@@ -87,20 +221,76 @@ export const useWorkoutStore = create<WorkoutStore>()(
           elapsedSeconds: 0,
           syncStatus: "pending",
         });
+
+        persistActiveLocallyAndCloud(newSession, get().setSyncStatus);
+      },
+
+      pauseWorkout: () => {
+        const { activeSession } = get();
+        if (!activeSession || activeSession.status !== "active") return;
+
+        const now = Date.now();
+        const accumulatedMs = computeSessionElapsedMs(activeSession, now);
+        const seconds = Math.floor(accumulatedMs / 1000);
+
+        const pausedSession: WorkoutSessionItem = {
+          ...activeSession,
+          status: "paused",
+          isPaused: true,
+          accumulatedElapsedMs: accumulatedMs,
+          currentSegmentStartedAt: null,
+          pausedAt: now,
+          durationSeconds: seconds,
+        };
+
+        set({
+          activeSession: pausedSession,
+          elapsedSeconds: seconds,
+          syncStatus: "pending",
+        });
+
+        persistActiveLocallyAndCloud(pausedSession, get().setSyncStatus);
+      },
+
+      resumeWorkout: () => {
+        const { activeSession } = get();
+        if (!activeSession || activeSession.status !== "paused") return;
+
+        const now = Date.now();
+        const resumedSession: WorkoutSessionItem = {
+          ...activeSession,
+          status: "active",
+          isPaused: false,
+          currentSegmentStartedAt: now,
+          pausedAt: null,
+        };
+
+        set({
+          activeSession: resumedSession,
+          syncStatus: "pending",
+        });
+
+        persistActiveLocallyAndCloud(resumedSession, get().setSyncStatus);
       },
 
       updateSessionMeta: (updates) => {
         const { activeSession } = get();
         if (!activeSession) return;
+        const nextSession: WorkoutSessionItem = { ...activeSession, ...updates };
         set({
-          activeSession: { ...activeSession, ...updates },
+          activeSession: nextSession,
           syncStatus: "pending",
         });
+        void saveActiveWorkoutOffline(nextSession);
       },
 
       finishWorkout: () => {
-        const { activeSession, elapsedSeconds } = get();
+        const { activeSession } = get();
         if (!activeSession) return null;
+
+        const now = Date.now();
+        const finalElapsedMs = computeSessionElapsedMs(activeSession, now);
+        const durationSeconds = Math.floor(finalElapsedMs / 1000);
 
         const totalVol = activeSession.exercises.reduce(
           (sum, ex) => sum + calculateVolume(ex.sets),
@@ -109,8 +299,12 @@ export const useWorkoutStore = create<WorkoutStore>()(
 
         const completedSession: WorkoutSessionItem = {
           ...activeSession,
-          completedAt: new Date().toISOString(),
-          durationSeconds: elapsedSeconds,
+          completedAt: new Date(now).toISOString(),
+          durationSeconds,
+          accumulatedElapsedMs: finalElapsedMs,
+          currentSegmentStartedAt: null,
+          pausedAt: null,
+          isPaused: false,
           status: "completed",
           totalVolume: totalVol,
         };
@@ -119,15 +313,11 @@ export const useWorkoutStore = create<WorkoutStore>()(
           activeSession: null,
           elapsedSeconds: 0,
           syncStatus: "synced",
-          restTimer: {
-            remainingSeconds: 0,
-            totalSeconds: 0,
-            isRunning: false,
-          },
+          restTimer: EMPTY_REST_TIMER,
         });
 
-        // Persist completed workout to Supabase
-        syncCompletedSessionToSupabase(completedSession).catch((err) =>
+        void clearActiveWorkoutOffline();
+        syncWorkoutSessionToSupabase(completedSession).catch((err) =>
           console.error("Failed to sync completed workout to Supabase:", err)
         );
 
@@ -135,79 +325,234 @@ export const useWorkoutStore = create<WorkoutStore>()(
       },
 
       discardWorkout: () => {
+        const { activeSession } = get();
         set({
           activeSession: null,
           elapsedSeconds: 0,
-          restTimer: {
-            remainingSeconds: 0,
-            totalSeconds: 0,
-            isRunning: false,
-          },
+          syncStatus: "synced",
+          restTimer: EMPTY_REST_TIMER,
         });
+
+        void clearActiveWorkoutOffline();
+        if (activeSession?.id) {
+          deleteWorkoutSessionFromSupabase(activeSession.id).catch(() => {});
+        }
+      },
+
+      syncTimersNow: () => {
+        const now = Date.now();
+        const { activeSession, elapsedSeconds, restTimer } = get();
+        let nextElapsed = elapsedSeconds;
+        let shouldUpdateSession = false;
+
+        if (activeSession) {
+          nextElapsed = Math.floor(computeSessionElapsedMs(activeSession, now) / 1000);
+          if (nextElapsed !== elapsedSeconds) {
+            shouldUpdateSession = true;
+          }
+        }
+
+        let nextRestTimer = restTimer;
+        let shouldUpdateRest = false;
+        let completedForAlert = false;
+        let alertExerciseName: string | undefined;
+
+        if (restTimer.isRunning && restTimer.endsAt) {
+          const remMs = Math.max(0, restTimer.endsAt - now);
+          const remSec = Math.ceil(remMs / 1000);
+
+          if (remMs <= 0) {
+            shouldUpdateRest = true;
+            if (restTimer.notifiedForEndsAt !== restTimer.endsAt) {
+              completedForAlert = true;
+              alertExerciseName = restTimer.exerciseName;
+            }
+            nextRestTimer = {
+              ...restTimer,
+              remainingSeconds: 0,
+              isRunning: false,
+              endsAt: null,
+              remainingMsWhenPaused: null,
+              notifiedForEndsAt: restTimer.endsAt,
+            };
+          } else if (remSec !== restTimer.remainingSeconds) {
+            shouldUpdateRest = true;
+            nextRestTimer = {
+              ...restTimer,
+              remainingSeconds: remSec,
+            };
+          }
+        }
+
+        if (shouldUpdateSession || shouldUpdateRest) {
+          set({
+            ...(shouldUpdateSession ? { elapsedSeconds: nextElapsed } : {}),
+            ...(shouldUpdateRest ? { restTimer: nextRestTimer } : {}),
+          });
+        }
+
+        if (completedForAlert) {
+          triggerRestCompletionAlert(alertExerciseName);
+        }
       },
 
       tickElapsed: () => {
-        const { activeSession } = get();
-        if (!activeSession) return;
-        set((state) => ({ elapsedSeconds: state.elapsedSeconds + 1 }));
+        get().syncTimersNow();
       },
 
-      addExerciseToWorkout: (exerciseId, exerciseName, defaultSets = 3) => {
+      addExerciseToWorkout: (exerciseId, _exerciseName, defaultSets = 3) => {
         const { activeSession } = get();
         if (!activeSession) return;
 
+        const exercisesList = useExerciseStore.getState().exercises;
+        const preferences = usePreferencesStore.getState().preferences;
+        const historySessions = useHistoryStore.getState().sessions;
+
+        const exMeta = exercisesList.find((ex) => ex.id === exerciseId);
+        const resolved = resolveExerciseConfig({
+          exercise: exMeta,
+          preferences,
+        });
+
+        const previousWorkingSets = getLatestCompletedWorkingSets(
+          historySessions,
+          exerciseId
+        );
+
         const sessionExerciseId = crypto.randomUUID();
-        const initialSets: SetLogItem[] = Array.from({ length: defaultSets }).map((_, idx) => ({
-          id: crypto.randomUUID(),
+        const initialSets = buildInitialExerciseSets({
           sessionExerciseId,
           sessionId: activeSession.id,
           exerciseId,
-          setNumber: idx + 1,
-          setType: "normal",
-          weight: 0,
-          reps: 0,
-          isCompleted: false,
-        }));
+          workingSetCount: defaultSets,
+          workingSetType: "normal",
+          defaultWeight: previousWorkingSets[0]?.weight ?? 0,
+          minReps: resolved.minReps,
+          maxReps: resolved.maxReps,
+          increment: resolved.progressionIncrement,
+          progressionEnabled: preferences.progressionSuggestionsEnabled,
+          previousWorkingSets,
+        });
 
         const newExercise: SessionExerciseItem = {
           id: sessionExerciseId,
           sessionId: activeSession.id,
           exerciseId,
           orderInSession: activeSession.exercises.length + 1,
+          minReps: resolved.minReps,
+          maxReps: resolved.maxReps,
+          restDuration: resolved.restDuration,
+          progressionIncrement: resolved.progressionIncrement,
           isCompleted: false,
+          exercise: exMeta,
           sets: initialSets,
         };
 
+        const updatedSession: WorkoutSessionItem = {
+          ...activeSession,
+          exercises: [...activeSession.exercises, newExercise],
+        };
+
         set({
-          activeSession: {
-            ...activeSession,
-            exercises: [...activeSession.exercises, newExercise],
-          },
+          activeSession: updatedSession,
           syncStatus: "pending",
         });
+
+        persistActiveLocallyAndCloud(updatedSession, get().setSyncStatus);
       },
 
       removeExerciseFromWorkout: (sessionExerciseId) => {
         const { activeSession } = get();
         if (!activeSession) return;
 
+        const updatedSession: WorkoutSessionItem = {
+          ...activeSession,
+          exercises: activeSession.exercises
+            .filter((ex) => ex.id !== sessionExerciseId)
+            .map((ex, i) => ({ ...ex, orderInSession: i + 1 })),
+        };
+
         set({
-          activeSession: {
-            ...activeSession,
-            exercises: activeSession.exercises.filter((ex) => ex.id !== sessionExerciseId),
-          },
+          activeSession: updatedSession,
           syncStatus: "pending",
         });
+
+        void saveActiveWorkoutOffline(updatedSession);
+        deleteSessionExerciseFromSupabase(sessionExerciseId).catch(() => {});
       },
 
       addSetToExercise: (sessionExerciseId, setType = "normal") => {
         const { activeSession } = get();
         if (!activeSession) return;
 
+        const exercisesList = useExerciseStore.getState().exercises;
+        const preferences = usePreferencesStore.getState().preferences;
+        const historySessions = useHistoryStore.getState().sessions;
+
         const updatedExercises = activeSession.exercises.map((ex) => {
           if (ex.id !== sessionExerciseId) return ex;
 
+          const exMeta = exercisesList.find((e) => e.id === ex.exerciseId) || ex.exercise;
+          const resolved = resolveExerciseConfig({
+            exercise: exMeta,
+            sessionExercise: ex,
+            preferences,
+          });
+
           const lastSet = ex.sets[ex.sets.length - 1];
+          const workingSetsSoFar = ex.sets.filter((s) => isWorkingSetType(s.setType));
+          const nextWorkingIndex = workingSetsSoFar.length; // 0-based
+
+          let targetWeight = lastSet ? lastSet.weight : 0;
+          let targetReps = resolved.minReps;
+          let previousWeight: number | null = null;
+          let previousReps: number | null = null;
+          let progressionReason: SetLogItem["progressionReason"] = "FIRST_TIME";
+
+          if (isWorkingSetType(setType)) {
+            const prevWorkingSets = getLatestCompletedWorkingSets(
+              historySessions,
+              ex.exerciseId
+            );
+            const matchedPrev = prevWorkingSets[nextWorkingIndex];
+            const lastWorkingTarget =
+              workingSetsSoFar[workingSetsSoFar.length - 1]?.targetReps ?? null;
+
+            const fallbackTarget =
+              lastWorkingTarget !== null
+                ? Math.max(1, lastWorkingTarget - 2)
+                : Math.max(1, resolved.minReps - nextWorkingIndex * 2);
+
+            const suggestion = calculateProgression({
+              exerciseId: ex.exerciseId,
+              setNumber: nextWorkingIndex + 1,
+              minReps: resolved.minReps,
+              maxReps: resolved.maxReps,
+              increment: resolved.progressionIncrement,
+              previousWeight: matchedPrev?.weight ?? targetWeight,
+              previousReps: matchedPrev?.reps ?? null,
+              fallbackTargetReps: fallbackTarget,
+              progressionEnabled: preferences.progressionSuggestionsEnabled,
+            });
+
+            targetWeight =
+              suggestion.targetWeight > 0 ? suggestion.targetWeight : targetWeight;
+            targetReps = suggestion.targetReps;
+            previousWeight = matchedPrev?.weight ?? null;
+            previousReps = matchedPrev?.reps ?? null;
+            progressionReason = suggestion.reasonType;
+          } else if (setType === "warmup") {
+            targetWeight =
+              targetWeight > 0 ? Math.round((targetWeight * 0.6) / 2.5) * 2.5 : 0;
+            targetReps = Math.min(resolved.minReps, 10);
+          } else if (setType === "drop") {
+            targetWeight =
+              targetWeight > 0
+                ? Math.max(0, Math.round((targetWeight * 0.75) / 2.5) * 2.5)
+                : 0;
+            targetReps = resolved.maxReps;
+          }
+
           const newSet: SetLogItem = {
             id: crypto.randomUUID(),
             sessionExerciseId,
@@ -215,8 +560,13 @@ export const useWorkoutStore = create<WorkoutStore>()(
             exerciseId: ex.exerciseId,
             setNumber: ex.sets.length + 1,
             setType,
-            weight: lastSet ? lastSet.weight : 0,
-            reps: lastSet ? lastSet.reps : 0,
+            weight: targetWeight,
+            reps: 0,
+            previousWeight,
+            previousReps,
+            targetWeight,
+            targetReps,
+            progressionReason,
             isCompleted: false,
           };
 
@@ -226,10 +576,17 @@ export const useWorkoutStore = create<WorkoutStore>()(
           };
         });
 
+        const updatedSession: WorkoutSessionItem = {
+          ...activeSession,
+          exercises: updatedExercises,
+        };
+
         set({
-          activeSession: { ...activeSession, exercises: updatedExercises },
+          activeSession: updatedSession,
           syncStatus: "pending",
         });
+
+        persistActiveLocallyAndCloud(updatedSession, get().setSyncStatus);
       },
 
       deleteSetFromExercise: (sessionExerciseId, setId) => {
@@ -239,7 +596,6 @@ export const useWorkoutStore = create<WorkoutStore>()(
         const updatedExercises = activeSession.exercises.map((ex) => {
           if (ex.id !== sessionExerciseId) return ex;
           const filteredSets = ex.sets.filter((s) => s.id !== setId);
-          // Re-index set numbers
           const renumbered = filteredSets.map((s, idx) => ({
             ...s,
             setNumber: idx + 1,
@@ -250,10 +606,18 @@ export const useWorkoutStore = create<WorkoutStore>()(
           };
         });
 
+        const updatedSession: WorkoutSessionItem = {
+          ...activeSession,
+          exercises: updatedExercises,
+        };
+
         set({
-          activeSession: { ...activeSession, exercises: updatedExercises },
+          activeSession: updatedSession,
           syncStatus: "pending",
         });
+
+        void saveActiveWorkoutOffline(updatedSession);
+        deleteSetLogFromSupabase(setId).catch(() => {});
       },
 
       updateSet: (sessionExerciseId, setId, updates) => {
@@ -268,10 +632,17 @@ export const useWorkoutStore = create<WorkoutStore>()(
           };
         });
 
+        const updatedSession: WorkoutSessionItem = {
+          ...activeSession,
+          exercises: updatedExercises,
+        };
+
         set({
-          activeSession: { ...activeSession, exercises: updatedExercises },
+          activeSession: updatedSession,
           syncStatus: "pending",
         });
+
+        void saveActiveWorkoutOffline(updatedSession);
       },
 
       toggleSetCompleted: (sessionExerciseId, setId) => {
@@ -280,9 +651,22 @@ export const useWorkoutStore = create<WorkoutStore>()(
 
         let shouldStartTimer = false;
         let completedSetNum: number | undefined;
+        let resolvedRestSeconds = 90;
+        let resolvedExerciseName: string | undefined;
+
+        const exercisesList = useExerciseStore.getState().exercises;
+        const preferences = usePreferencesStore.getState().preferences;
 
         const updatedExercises = activeSession.exercises.map((ex) => {
           if (ex.id !== sessionExerciseId) return ex;
+
+          const exMeta = exercisesList.find((e) => e.id === ex.exerciseId) || ex.exercise;
+          const resolved = resolveExerciseConfig({
+            exercise: exMeta,
+            sessionExercise: ex,
+            preferences,
+          });
+
           return {
             ...ex,
             sets: ex.sets.map((s) => {
@@ -291,6 +675,8 @@ export const useWorkoutStore = create<WorkoutStore>()(
                 if (nextStatus) {
                   shouldStartTimer = true;
                   completedSetNum = s.setNumber;
+                  resolvedRestSeconds = resolved.restDuration;
+                  resolvedExerciseName = exMeta?.name;
                 }
                 return { ...s, isCompleted: nextStatus };
               }
@@ -299,22 +685,34 @@ export const useWorkoutStore = create<WorkoutStore>()(
           };
         });
 
+        const updatedSession: WorkoutSessionItem = {
+          ...activeSession,
+          exercises: updatedExercises,
+        };
+
         set({
-          activeSession: { ...activeSession, exercises: updatedExercises },
+          activeSession: updatedSession,
           syncStatus: "pending",
         });
 
+        persistActiveLocallyAndCloud(updatedSession, get().setSyncStatus);
+
         if (shouldStartTimer) {
-          get().startRestTimer(90, undefined, completedSetNum);
+          get().startRestTimer(resolvedRestSeconds, resolvedExerciseName, completedSetNum);
         }
       },
 
       startRestTimer: (seconds, exerciseName, setNumber) => {
+        const safeSeconds = Math.max(1, Math.round(seconds));
+        const endsAt = Date.now() + safeSeconds * 1000;
         set({
           restTimer: {
-            remainingSeconds: seconds,
-            totalSeconds: seconds,
+            remainingSeconds: safeSeconds,
+            totalSeconds: safeSeconds,
             isRunning: true,
+            endsAt,
+            remainingMsWhenPaused: null,
+            notifiedForEndsAt: null,
             exerciseName,
             setNumber,
           },
@@ -322,83 +720,90 @@ export const useWorkoutStore = create<WorkoutStore>()(
       },
 
       pauseRestTimer: () => {
-        set((state) => ({
-          restTimer: { ...state.restTimer, isRunning: false },
-        }));
-      },
-
-      resumeRestTimer: () => {
-        set((state) => ({
-          restTimer: { ...state.restTimer, isRunning: true },
-        }));
-      },
-
-      resetRestTimer: () => {
+        const { restTimer } = get();
+        if (!restTimer.isRunning) return;
+        const remMs = computeRestRemainingMs(restTimer, Date.now());
         set({
           restTimer: {
-            remainingSeconds: 0,
-            totalSeconds: 0,
+            ...restTimer,
             isRunning: false,
+            endsAt: null,
+            remainingMsWhenPaused: remMs,
+            remainingSeconds: Math.ceil(remMs / 1000),
           },
         });
       },
 
-      addRestSeconds: (seconds) => {
-        set((state) => ({
+      resumeRestTimer: () => {
+        const { restTimer } = get();
+        if (restTimer.isRunning) return;
+        const remMs =
+          restTimer.remainingMsWhenPaused ?? restTimer.remainingSeconds * 1000;
+        if (remMs <= 0) return;
+        const endsAt = Date.now() + remMs;
+        set({
           restTimer: {
-            ...state.restTimer,
-            remainingSeconds: state.restTimer.remainingSeconds + seconds,
-            totalSeconds: state.restTimer.totalSeconds + seconds,
+            ...restTimer,
+            isRunning: true,
+            endsAt,
+            remainingMsWhenPaused: null,
+            notifiedForEndsAt: null,
           },
-        }));
+        });
       },
 
-      tickRestTimer: () => {
-        const { restTimer } = get();
-        if (!restTimer.isRunning || restTimer.remainingSeconds <= 0) return;
+      resetRestTimer: () => {
+        set({ restTimer: EMPTY_REST_TIMER });
+      },
 
-        const newRemaining = restTimer.remainingSeconds - 1;
-        if (newRemaining <= 0) {
-          // Timer finished
-          if (typeof window !== "undefined") {
-            try {
-              if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-            } catch {
-              // Ignore vibration failure
-            }
-          }
+      addRestSeconds: (seconds) => {
+        const { restTimer } = get();
+        const deltaMs = seconds * 1000;
+        if (restTimer.isRunning && restTimer.endsAt) {
+          const nextEndsAt = restTimer.endsAt + deltaMs;
+          const remMs = Math.max(0, nextEndsAt - Date.now());
           set({
             restTimer: {
               ...restTimer,
-              remainingSeconds: 0,
-              isRunning: false,
+              endsAt: nextEndsAt,
+              remainingSeconds: Math.ceil(remMs / 1000),
+              totalSeconds: restTimer.totalSeconds + seconds,
+              notifiedForEndsAt: null,
             },
           });
         } else {
+          const baseMs =
+            restTimer.remainingMsWhenPaused ?? restTimer.remainingSeconds * 1000;
+          const nextMs = Math.max(0, baseMs + deltaMs);
           set({
             restTimer: {
               ...restTimer,
-              remainingSeconds: newRemaining,
+              remainingMsWhenPaused: nextMs,
+              remainingSeconds: Math.ceil(nextMs / 1000),
+              totalSeconds: restTimer.totalSeconds + seconds,
             },
           });
         }
+      },
+
+      tickRestTimer: () => {
+        get().syncTimersNow();
       },
 
       setSyncStatus: (status) => set({ syncStatus: status }),
     }),
     {
       name: "liftr-workout-storage",
-      version: 2,
-      migrate: () => ({
-        activeSession: null,
-        syncStatus: "synced",
-        elapsedSeconds: 0,
-        restTimer: {
-          remainingSeconds: 0,
-          totalSeconds: 0,
-          isRunning: false,
-        },
-      }),
+      version: 3,
+      migrate: (persistedState: unknown) => {
+        const prev = persistedState as Partial<WorkoutStore> | undefined;
+        return {
+          activeSession: prev?.activeSession || null,
+          syncStatus: prev?.syncStatus || "synced",
+          elapsedSeconds: prev?.elapsedSeconds || 0,
+          restTimer: prev?.restTimer || EMPTY_REST_TIMER,
+        };
+      },
       storage: createJSONStorage(() => localStorage),
     }
   )

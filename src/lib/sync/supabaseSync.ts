@@ -1,5 +1,10 @@
 import { createClient } from "@/lib/supabase/client";
 import {
+  getPendingSyncOperations,
+  queueSyncOperation,
+  removeSyncOperation,
+} from "@/lib/offline/db";
+import {
   WorkoutPlanItem,
   WorkoutSessionItem,
   WeightLogItem,
@@ -126,9 +131,9 @@ export async function deletePlanExerciseFromSupabase(peId: string): Promise<void
 }
 
 /**
- * 2. WORKOUT SESSIONS & SET LOGS SYNC
+ * 2. WORKOUT SESSIONS & SET LOGS SYNC (Active, Paused, and Completed)
  */
-export async function syncCompletedSessionToSupabase(session: WorkoutSessionItem): Promise<boolean> {
+export async function syncWorkoutSessionToSupabase(session: WorkoutSessionItem): Promise<boolean> {
   const supabase = createClient();
   const {
     data: { user },
@@ -136,8 +141,22 @@ export async function syncCompletedSessionToSupabase(session: WorkoutSessionItem
   if (!user) return false;
 
   const sessionId = ensureUUID(session.id);
+  const isPaused = session.status === "paused" || Boolean(session.isPaused);
+  const dbStatus = session.status === "paused" ? "active" : session.status || "active";
 
-  // 1. Upsert workout_session
+  // If offline, queue workout sync immediately
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    await queueSyncOperation({
+      userId: user.id,
+      action: "update",
+      entityType: "workout",
+      payload: session,
+      idempotencyKey: session.idempotencyKey || `sess_${sessionId}`,
+    });
+    return false;
+  }
+
+  // 1. Upsert workout_session (idempotent by primary key `id`)
   const { error: sessError } = await supabase.from("workout_sessions").upsert(
     {
       id: sessionId,
@@ -147,9 +166,13 @@ export async function syncCompletedSessionToSupabase(session: WorkoutSessionItem
       plan_day_id: session.planDayId ? ensureUUID(session.planDayId) : null,
       phase_id: session.phaseId ? ensureUUID(session.phaseId) : null,
       started_at: session.startedAt,
-      completed_at: session.completedAt || new Date().toISOString(),
+      completed_at: session.completedAt || null,
       duration_seconds: session.durationSeconds || 0,
-      status: session.status || "completed",
+      is_paused: isPaused,
+      accumulated_elapsed_ms: Math.max(0, Math.round(session.accumulatedElapsedMs ?? 0)),
+      current_segment_started_at: session.currentSegmentStartedAt ?? null,
+      paused_at: session.pausedAt ?? null,
+      status: dbStatus,
       notes: session.notes || null,
       total_volume: session.totalVolume || 0,
       idempotency_key: session.idempotencyKey || `sess_${sessionId}`,
@@ -160,10 +183,17 @@ export async function syncCompletedSessionToSupabase(session: WorkoutSessionItem
 
   if (sessError) {
     console.error("Failed to sync workout_session:", sessError);
+    await queueSyncOperation({
+      userId: user.id,
+      action: "update",
+      entityType: "workout",
+      payload: session,
+      idempotencyKey: session.idempotencyKey || `sess_${sessionId}`,
+    });
     return false;
   }
 
-  // 2. Insert session_exercises & set_logs
+  // 2. Upsert session_exercises & set_logs
   for (const sessEx of session.exercises) {
     const sessionExerciseId = ensureUUID(sessEx.id);
     const exerciseId = ensureUUID(sessEx.exerciseId);
@@ -174,6 +204,10 @@ export async function syncCompletedSessionToSupabase(session: WorkoutSessionItem
         session_id: sessionId,
         exercise_id: exerciseId,
         order_in_session: sessEx.orderInSession,
+        min_reps: sessEx.minReps ?? null,
+        max_reps: sessEx.maxReps ?? null,
+        rest_duration: sessEx.restDuration ?? null,
+        progression_increment: sessEx.progressionIncrement ?? null,
         notes: sessEx.notes || null,
         is_completed: sessEx.isCompleted || false,
         superset_group: sessEx.supersetGroup || null,
@@ -202,10 +236,10 @@ export async function syncCompletedSessionToSupabase(session: WorkoutSessionItem
           reps: setLog.reps || 0,
           is_completed: setLog.isCompleted || false,
           rpe: setLog.rpe || null,
-          previous_weight: setLog.previousWeight || null,
-          previous_reps: setLog.previousReps || null,
-          target_weight: setLog.targetWeight || null,
-          target_reps: setLog.targetReps || null,
+          previous_weight: setLog.previousWeight ?? null,
+          previous_reps: setLog.previousReps ?? null,
+          target_weight: setLog.targetWeight ?? null,
+          target_reps: setLog.targetReps ?? null,
           notes: setLog.notes || null,
         },
         { onConflict: "id" }
@@ -216,10 +250,24 @@ export async function syncCompletedSessionToSupabase(session: WorkoutSessionItem
   return true;
 }
 
+export const syncCompletedSessionToSupabase = syncWorkoutSessionToSupabase;
+
 export async function deleteWorkoutSessionFromSupabase(sessionId: string): Promise<void> {
   const supabase = createClient();
   const id = ensureUUID(sessionId);
   await supabase.from("workout_sessions").delete().eq("id", id);
+}
+
+export async function deleteSessionExerciseFromSupabase(sessionExerciseId: string): Promise<void> {
+  const supabase = createClient();
+  const id = ensureUUID(sessionExerciseId);
+  await supabase.from("session_exercises").delete().eq("id", id);
+}
+
+export async function deleteSetLogFromSupabase(setId: string): Promise<void> {
+  const supabase = createClient();
+  const id = ensureUUID(setId);
+  await supabase.from("set_logs").delete().eq("id", id);
 }
 
 /**
@@ -348,6 +396,7 @@ export async function syncPreferencesToSupabase(prefs: Partial<UserPreferences>)
       timer_sound_enabled: prefs.timerSoundEnabled ?? true,
       timer_vibrate_enabled: prefs.timerVibrateEnabled ?? true,
       browser_notifications_enabled: prefs.browserNotificationsEnabled ?? false,
+      keep_screen_awake: prefs.keepScreenAwake ?? false,
       updated_at: new Date().toISOString(),
     },
     { onConflict: "user_id" }
@@ -383,8 +432,10 @@ export async function syncCustomExerciseToSupabase(ex: Exercise): Promise<boolea
       secondary_muscle_groups: ex.secondaryMuscleGroups || [],
       equipment: ex.equipment,
       weight_unit: ex.weightUnit || "kg",
-      default_rest_duration: ex.defaultRestDuration || 90,
-      progression_increment: ex.progressionIncrement || 2.5,
+      default_rest_duration: ex.defaultRestDuration ?? null,
+      progression_increment: ex.progressionIncrement ?? null,
+      default_min_reps: ex.defaultMinReps ?? null,
+      default_max_reps: ex.defaultMaxReps ?? null,
       description: ex.description || null,
       is_system: false,
       is_favorite: ex.isFavorite || false,
@@ -439,4 +490,39 @@ export async function syncPersonalRecordToSupabase(pr: PersonalRecordItem): Prom
     return false;
   }
   return true;
+}
+
+/**
+ * 8. OFFLINE QUEUE FLUSH
+ * Replays pending IndexedDB operations safely in FIFO order using idempotent upserts.
+ */
+export async function flushOfflineSyncQueue(expectedUserId: string): Promise<number> {
+  if (!expectedUserId) return 0;
+  if (typeof navigator !== "undefined" && !navigator.onLine) return 0;
+
+  const pending = await getPendingSyncOperations(expectedUserId);
+  if (pending.length === 0) return 0;
+
+  let syncedCount = 0;
+  for (const op of pending) {
+    try {
+      let ok = false;
+      if (op.entityType === "workout") {
+        ok = await syncWorkoutSessionToSupabase(op.payload as WorkoutSessionItem);
+      } else if (op.entityType === "weight") {
+        ok = await syncWeightLogToSupabase(op.payload as WeightLogItem);
+      } else if (op.entityType === "measurement") {
+        ok = await syncMeasurementToSupabase(op.payload as BodyMeasurementItem);
+      }
+
+      if (ok) {
+        await removeSyncOperation(op.id);
+        syncedCount++;
+      }
+    } catch {
+      // Keep failed operation in queue for next retry
+    }
+  }
+
+  return syncedCount;
 }

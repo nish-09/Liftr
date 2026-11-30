@@ -1,0 +1,487 @@
+import assert from "node:assert/strict";
+import { createClient } from "@supabase/supabase-js";
+import * as dotenv from "dotenv";
+import { computeSessionElapsedMs, computeRestRemainingMs, RestTimerState } from "../src/stores/useWorkoutStore";
+import { resolveExerciseConfig } from "../src/lib/config/exerciseConfig";
+import {
+  buildInitialExerciseSets,
+  getLatestCompletedWorkingSets,
+} from "../src/lib/progression/engine";
+import { Exercise, UserPreferences, WorkoutSessionItem } from "../src/types";
+
+dotenv.config({ path: ".env.local" });
+
+async function runTests() {
+  console.log("=== 1. TIMESTAMP-BASED WORKOUT & REST TIMER TESTS ===");
+
+  const t0 = 1_700_000_000_000;
+  const activeSess: WorkoutSessionItem = {
+    id: crypto.randomUUID(),
+    userId: "user-1",
+    name: "Test Session",
+    startedAt: new Date(t0).toISOString(),
+    durationSeconds: 0,
+    accumulatedElapsedMs: 0,
+    currentSegmentStartedAt: t0,
+    pausedAt: null,
+    isPaused: false,
+    status: "active",
+    totalVolume: 0,
+    exercises: [],
+  };
+
+  // Run 60s -> ~60s
+  assert.equal(Math.floor(computeSessionElapsedMs(activeSess, t0 + 60_000) / 1000), 60);
+  // Run 5 mins -> 300s
+  assert.equal(Math.floor(computeSessionElapsedMs(activeSess, t0 + 300_000) / 1000), 300);
+  // Minimize / Tab switch / Refresh / Screen lock catch-up: 2 mins, 3 mins, 5 mins
+  assert.equal(Math.floor(computeSessionElapsedMs(activeSess, t0 + 120_000) / 1000), 120);
+  assert.equal(Math.floor(computeSessionElapsedMs(activeSess, t0 + 180_000) / 1000), 180);
+
+  // Pause at +120s for 2 minutes (until +240s) -> must stay 120s!
+  const pausedSess: WorkoutSessionItem = {
+    ...activeSess,
+    status: "paused",
+    isPaused: true,
+    accumulatedElapsedMs: 120_000,
+    currentSegmentStartedAt: null,
+    pausedAt: t0 + 120_000,
+  };
+  assert.equal(Math.floor(computeSessionElapsedMs(pausedSess, t0 + 240_000) / 1000), 120);
+
+  // Resume at +240s and check at +300s -> 120 + 60 = 180s
+  const resumedSess: WorkoutSessionItem = {
+    ...pausedSess,
+    status: "active",
+    isPaused: false,
+    currentSegmentStartedAt: t0 + 240_000,
+    pausedAt: null,
+  };
+  assert.equal(Math.floor(computeSessionElapsedMs(resumedSess, t0 + 300_000) / 1000), 180);
+
+  // Rest timer timestamp accuracy
+  const rest: RestTimerState = {
+    remainingSeconds: 150,
+    totalSeconds: 150,
+    isRunning: true,
+    endsAt: t0 + 150_000,
+    remainingMsWhenPaused: null,
+    notifiedForEndsAt: null,
+  };
+  assert.equal(Math.ceil(computeRestRemainingMs(rest, t0 + 90_000) / 1000), 60);
+  assert.equal(Math.ceil(computeRestRemainingMs(rest, t0 + 160_000) / 1000), 0);
+  console.log("PASS: Timestamp-based workout & rest timer tests passed!");
+
+  console.log("\n=== 2. EXERCISE CONFIGURATION PRECEDENCE TESTS ===");
+  const globalPrefs: UserPreferences = {
+    id: "p1",
+    userId: "u1",
+    weightUnit: "kg",
+    dateFormat: "YYYY-MM-DD",
+    timeZone: "UTC",
+    defaultRestDuration: 90,
+    defaultRepRangeMin: 8,
+    defaultRepRangeMax: 12,
+    defaultProgressionIncrement: 2.5,
+    progressionSuggestionsEnabled: true,
+    timerSoundEnabled: true,
+    timerVibrateEnabled: true,
+    browserNotificationsEnabled: false,
+    keepScreenAwake: false,
+  };
+
+  const exerciseWithOverrides: Exercise = {
+    id: "ex-override",
+    name: "Incline Press",
+    primaryMuscleGroup: "chest",
+    secondaryMuscleGroups: [],
+    equipment: "barbell",
+    weightUnit: "kg",
+    defaultRestDuration: 150,
+    progressionIncrement: 5,
+    defaultMinReps: 6,
+    defaultMaxReps: 10,
+    isSystem: false,
+    isFavorite: false,
+    isArchived: false,
+  };
+
+  const resolvedOverride = resolveExerciseConfig({
+    exercise: exerciseWithOverrides,
+    preferences: globalPrefs,
+  });
+  assert.equal(resolvedOverride.restDuration, 150);
+  assert.equal(resolvedOverride.progressionIncrement, 5);
+  assert.equal(resolvedOverride.minReps, 6);
+  assert.equal(resolvedOverride.maxReps, 10);
+
+  // Exercise without overrides inherits global defaults
+  const exerciseNoOverrides: Exercise = {
+    id: "ex-default",
+    name: "Lateral Raise",
+    primaryMuscleGroup: "shoulders",
+    secondaryMuscleGroups: [],
+    equipment: "dumbbell",
+    weightUnit: "kg",
+    defaultRestDuration: null,
+    progressionIncrement: null,
+    defaultMinReps: null,
+    defaultMaxReps: null,
+    isSystem: false,
+    isFavorite: false,
+    isArchived: false,
+  };
+
+  const resolvedGlobal = resolveExerciseConfig({
+    exercise: exerciseNoOverrides,
+    preferences: globalPrefs,
+  });
+  assert.equal(resolvedGlobal.restDuration, 90);
+  assert.equal(resolvedGlobal.progressionIncrement, 2.5);
+  assert.equal(resolvedGlobal.minReps, 8);
+  assert.equal(resolvedGlobal.maxReps, 12);
+
+  // Change global defaults -> overridden exercise unchanged, non-overridden updates
+  const updatedGlobal: UserPreferences = {
+    ...globalPrefs,
+    defaultRestDuration: 120,
+    defaultProgressionIncrement: 1.25,
+    defaultRepRangeMin: 10,
+    defaultRepRangeMax: 15,
+  };
+  const afterChangeOverride = resolveExerciseConfig({
+    exercise: exerciseWithOverrides,
+    preferences: updatedGlobal,
+  });
+  assert.equal(afterChangeOverride.restDuration, 150);
+  assert.equal(afterChangeOverride.progressionIncrement, 5);
+  assert.equal(afterChangeOverride.minReps, 6);
+  assert.equal(afterChangeOverride.maxReps, 10);
+
+  const afterChangeGlobal = resolveExerciseConfig({
+    exercise: exerciseNoOverrides,
+    preferences: updatedGlobal,
+  });
+  assert.equal(afterChangeGlobal.restDuration, 120);
+  assert.equal(afterChangeGlobal.progressionIncrement, 1.25);
+  assert.equal(afterChangeGlobal.minReps, 10);
+  assert.equal(afterChangeGlobal.maxReps, 15);
+  console.log("PASS: Centralized exercise configuration precedence tests passed!");
+
+  console.log("\n=== 3. PROGRESSIVE OVERLOAD DESCENDING REPS & BOUNDARIES TESTS ===");
+
+  // 3A. First time, 3 sets (8, 6, 4)
+  const firstTimeSets = buildInitialExerciseSets({
+    sessionExerciseId: "se1",
+    sessionId: "s1",
+    exerciseId: "ex1",
+    workingSetCount: 3,
+    minReps: 8,
+    maxReps: 12,
+    increment: 2.5,
+    previousWorkingSets: [],
+  });
+  assert.deepEqual(
+    firstTimeSets.map((s) => s.targetReps),
+    [8, 6, 4]
+  );
+
+  // 3B. First time, 5 sets (8, 6, 4, 2, 1)
+  const fiveSets = buildInitialExerciseSets({
+    sessionExerciseId: "se1",
+    sessionId: "s1",
+    exerciseId: "ex1",
+    workingSetCount: 5,
+    minReps: 8,
+    maxReps: 12,
+    increment: 2.5,
+    previousWorkingSets: [],
+  });
+  assert.deepEqual(
+    fiveSets.map((s) => s.targetReps),
+    [8, 6, 4, 2, 1]
+  );
+
+  // 3C. Previous [8, 6, 4] -> [10, 8, 6]
+  const nextWeek1 = buildInitialExerciseSets({
+    sessionExerciseId: "se2",
+    sessionId: "s2",
+    exerciseId: "ex1",
+    workingSetCount: 3,
+    minReps: 8,
+    maxReps: 12,
+    increment: 2.5,
+    previousWorkingSets: [
+      { weight: 20, reps: 8 },
+      { weight: 20, reps: 6 },
+      { weight: 20, reps: 4 },
+    ],
+  });
+  assert.deepEqual(
+    nextWeek1.map((s) => s.targetReps),
+    [10, 8, 6]
+  );
+  assert.deepEqual(
+    nextWeek1.map((s) => s.previousReps),
+    [8, 6, 4]
+  );
+
+  // 3D. Previous [10, 8, 6] -> [12, 10, 8]
+  const nextWeek2 = buildInitialExerciseSets({
+    sessionExerciseId: "se3",
+    sessionId: "s3",
+    exerciseId: "ex1",
+    workingSetCount: 3,
+    minReps: 8,
+    maxReps: 12,
+    increment: 2.5,
+    previousWorkingSets: [
+      { weight: 20, reps: 10 },
+      { weight: 20, reps: 8 },
+      { weight: 20, reps: 6 },
+    ],
+  });
+  assert.deepEqual(
+    nextWeek2.map((s) => s.targetReps),
+    [12, 10, 8]
+  );
+
+  // 3E. Previous [12, 10, 8] with range 6-15 -> [14, 12, 10]
+  const nextWeekWideRange = buildInitialExerciseSets({
+    sessionExerciseId: "se4",
+    sessionId: "s4",
+    exerciseId: "ex1",
+    workingSetCount: 3,
+    minReps: 6,
+    maxReps: 15,
+    increment: 2.5,
+    previousWorkingSets: [
+      { weight: 20, reps: 12 },
+      { weight: 20, reps: 10 },
+      { weight: 20, reps: 8 },
+    ],
+  });
+  assert.deepEqual(
+    nextWeekWideRange.map((s) => s.targetReps),
+    [14, 12, 10]
+  );
+
+  // 3F. Previous [12, 10, 8] with strict range 8-12 -> Set 1 triggers +5kg step up & resets to 8; Set 2 -> 12; Set 3 -> 10
+  const nextWeekBoundary = buildInitialExerciseSets({
+    sessionExerciseId: "se5",
+    sessionId: "s5",
+    exerciseId: "ex1",
+    workingSetCount: 3,
+    minReps: 8,
+    maxReps: 12,
+    increment: 5,
+    previousWorkingSets: [
+      { weight: 20, reps: 12 },
+      { weight: 20, reps: 10 },
+      { weight: 20, reps: 8 },
+    ],
+  });
+  assert.deepEqual(
+    nextWeekBoundary.map((s) => ({ w: s.targetWeight, r: s.targetReps })),
+    [
+      { w: 25, r: 8 },
+      { w: 20, r: 12 },
+      { w: 20, r: 10 },
+    ]
+  );
+
+  // 3G. Warmups, drop sets, incomplete workouts excluded; different plan matched by exerciseId
+  const historyWithMixedSets: WorkoutSessionItem[] = [
+    {
+      id: "incomplete-sess",
+      userId: "u1",
+      name: "Incomplete",
+      startedAt: new Date(t0 + 500_000).toISOString(),
+      durationSeconds: 100,
+      status: "active", // Must be ignored!
+      totalVolume: 0,
+      exercises: [
+        {
+          id: "se-inc",
+          sessionId: "incomplete-sess",
+          exerciseId: "ex1",
+          orderInSession: 1,
+          isCompleted: false,
+          sets: [
+            {
+              id: "sl-inc",
+              sessionExerciseId: "se-inc",
+              sessionId: "incomplete-sess",
+              exerciseId: "ex1",
+              setNumber: 1,
+              setType: "normal",
+              weight: 999,
+              reps: 99,
+              isCompleted: true,
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: "plan-b-completed",
+      userId: "u1",
+      planId: "plan-B",
+      name: "Plan B Session",
+      startedAt: new Date(t0).toISOString(),
+      completedAt: new Date(t0 + 3600_000).toISOString(),
+      durationSeconds: 3600,
+      status: "completed",
+      totalVolume: 500,
+      exercises: [
+        {
+          id: "se-b",
+          sessionId: "plan-b-completed",
+          exerciseId: "ex1",
+          orderInSession: 1,
+          isCompleted: true,
+          sets: [
+            { id: "w1", sessionExerciseId: "se-b", sessionId: "plan-b-completed", exerciseId: "ex1", setNumber: 1, setType: "warmup", weight: 10, reps: 15, isCompleted: true },
+            { id: "n1", sessionExerciseId: "se-b", sessionId: "plan-b-completed", exerciseId: "ex1", setNumber: 2, setType: "normal", weight: 40, reps: 8, isCompleted: true },
+            { id: "n2", sessionExerciseId: "se-b", sessionId: "plan-b-completed", exerciseId: "ex1", setNumber: 3, setType: "normal", weight: 40, reps: 6, isCompleted: true },
+            { id: "n3", sessionExerciseId: "se-b", sessionId: "plan-b-completed", exerciseId: "ex1", setNumber: 4, setType: "normal", weight: 40, reps: 4, isCompleted: true },
+            { id: "d1", sessionExerciseId: "se-b", sessionId: "plan-b-completed", exerciseId: "ex1", setNumber: 5, setType: "drop", weight: 25, reps: 14, isCompleted: true },
+          ],
+        },
+      ],
+    },
+  ];
+  const matchedPrev = getLatestCompletedWorkingSets(historyWithMixedSets, "ex1");
+  assert.deepEqual(
+    matchedPrev.map((s) => ({ w: s.weight, r: s.reps })),
+    [
+      { w: 40, r: 8 },
+      { w: 40, r: 6 },
+      { w: 40, r: 4 },
+    ]
+  );
+
+  // 3H. Missing set fallback (previous 2 sets [10, 8], today 3 sets -> [12, 10, 8])
+  const missingSetFallback = buildInitialExerciseSets({
+    sessionExerciseId: "se6",
+    sessionId: "s6",
+    exerciseId: "ex1",
+    workingSetCount: 3,
+    minReps: 8,
+    maxReps: 12,
+    increment: 2.5,
+    previousWorkingSets: [
+      { weight: 30, reps: 10 },
+      { weight: 30, reps: 8 },
+    ],
+  });
+  assert.deepEqual(
+    missingSetFallback.map((s) => s.targetReps),
+    [12, 10, 8]
+  );
+  console.log("PASS: Descending rep progression, exclusions, & cross-plan matching tests passed!");
+
+  console.log("\n=== 4. LIVE WORKOUT SUPABASE PERSISTENCE & TWO-ACCOUNT ISOLATION TESTS ===");
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
+  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false } });
+  const clientA = createClient(supabaseUrl, anonKey, { auth: { persistSession: false } });
+  const clientB = createClient(supabaseUrl, anonKey, { auth: { persistSession: false } });
+
+  const ts = Date.now();
+  const pw = "LiveAudit#2026!";
+  const emailA = `live.a.${ts}@test.liftr.app`;
+  const emailB = `live.b.${ts}@test.liftr.app`;
+
+  const { data: uA } = await admin.auth.admin.createUser({ email: emailA, password: pw, email_confirm: true });
+  const { data: uB } = await admin.auth.admin.createUser({ email: emailB, password: pw, email_confirm: true });
+  assert.ok(uA.user && uB.user);
+
+  await clientA.auth.signInWithPassword({ email: emailA, password: pw });
+  await clientB.auth.signInWithPassword({ email: emailB, password: pw });
+
+  // Account A starts active workout & pauses it
+  const sessId = crypto.randomUUID();
+  const seId = crypto.randomUUID();
+  const setId = crypto.randomUUID();
+  const benchId = "00000000-0000-0000-0000-000000000101";
+
+  const { error: e1 } = await clientA.from("workout_sessions").upsert({
+    id: sessId,
+    user_id: uA.user.id,
+    name: "Live Pause/Resume Persistence Test",
+    status: "active",
+    is_paused: true,
+    accumulated_elapsed_ms: 120_000,
+    duration_seconds: 120,
+    paused_at: Date.now(),
+    idempotency_key: `sess_${sessId}`,
+  });
+  assert.ifError(e1);
+
+  const { error: e2 } = await clientA.from("session_exercises").upsert({
+    id: seId,
+    session_id: sessId,
+    exercise_id: benchId,
+    order_in_session: 1,
+    min_reps: 6,
+    max_reps: 10,
+    rest_duration: 150,
+    progression_increment: 5,
+  });
+  assert.ifError(e2);
+
+  const { error: e3 } = await clientA.from("set_logs").upsert({
+    id: setId,
+    session_exercise_id: seId,
+    session_id: sessId,
+    exercise_id: benchId,
+    user_id: uA.user.id,
+    set_number: 1,
+    set_type: "normal",
+    weight: 60,
+    reps: 10,
+    previous_weight: 60,
+    previous_reps: 8,
+    target_weight: 60,
+    target_reps: 10,
+    is_completed: true,
+  });
+  assert.ifError(e3);
+
+  // Account A resumes & upserts same session -> no duplicate session created
+  const { error: e4 } = await clientA.from("workout_sessions").upsert({
+    id: sessId,
+    user_id: uA.user.id,
+    name: "Live Pause/Resume Persistence Test",
+    status: "active",
+    is_paused: false,
+    accumulated_elapsed_ms: 120_000,
+    current_segment_started_at: Date.now(),
+    paused_at: null,
+  });
+  assert.ifError(e4);
+
+  const { data: sessRows } = await clientA.from("workout_sessions").select("*").eq("id", sessId);
+  assert.equal(sessRows?.length, 1);
+  assert.equal(sessRows?.[0].accumulated_elapsed_ms, 120_000);
+
+  // Account B cannot access Account A's active workout or set targets
+  const { data: leakSess } = await clientB.from("workout_sessions").select("*").eq("id", sessId);
+  assert.equal(leakSess?.length, 0);
+  const { data: leakSets } = await clientB.from("set_logs").select("*").eq("id", setId);
+  assert.equal(leakSets?.length, 0);
+
+  // Cleanup test accounts
+  await admin.auth.admin.deleteUser(uA.user.id);
+  await admin.auth.admin.deleteUser(uB.user.id);
+
+  console.log("PASS: Active/paused workout persistence, no duplicates, and RLS isolation passed!");
+  console.log("\n=== ALL LIVE WORKOUT AUDIT TESTS PASSED ===");
+}
+
+runTests().catch((err) => {
+  console.error("TEST FAILED:", err);
+  process.exit(1);
+});

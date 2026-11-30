@@ -102,6 +102,36 @@ export async function queueSyncOperation(operation: {
 }
 
 /**
+ * Returns all pending offline sync operations belonging to expectedUserId.
+ */
+export async function getPendingSyncOperations(expectedUserId: string) {
+  if (!expectedUserId) return [];
+  try {
+    const db = await getDB();
+    if (!db) return [];
+    const all = await db.getAll("sync_queue");
+    return all
+      .filter((op) => op.userId === expectedUserId)
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Removes a successfully synchronized operation from the IndexedDB sync queue.
+ */
+export async function removeSyncOperation(id: string): Promise<void> {
+  try {
+    const db = await getDB();
+    if (!db) return;
+    await db.delete("sync_queue", id);
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+/**
  * Clears all offline IndexedDB stores (used on sign-out or user switch).
  */
 export async function clearAllOfflineData(): Promise<void> {

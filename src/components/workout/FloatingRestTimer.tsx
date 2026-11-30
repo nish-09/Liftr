@@ -11,19 +11,10 @@ export default function FloatingRestTimer() {
   const resumeRestTimer = useWorkoutStore((state) => state.resumeRestTimer);
   const resetRestTimer = useWorkoutStore((state) => state.resetRestTimer);
   const addRestSeconds = useWorkoutStore((state) => state.addRestSeconds);
-  const tickRestTimer = useWorkoutStore((state) => state.tickRestTimer);
 
   useEffect(() => {
     setMounted(true);
   }, []);
-
-  useEffect(() => {
-    if (!restTimer.isRunning) return;
-    const interval = setInterval(() => {
-      tickRestTimer();
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [restTimer.isRunning, tickRestTimer]);
 
   if (!mounted || (restTimer.remainingSeconds <= 0 && !restTimer.isRunning)) {
     return null;

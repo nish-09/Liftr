@@ -2,6 +2,8 @@
 
 import { useState, useMemo } from "react";
 import { useExerciseStore } from "@/stores/useExerciseStore";
+import { usePreferencesStore } from "@/stores/usePreferencesStore";
+import { resolveExerciseConfig } from "@/lib/config/exerciseConfig";
 import { MuscleGroup, Equipment, Exercise } from "@/types";
 import { TARGET_MUSCLE_PARTS_BY_GROUP } from "@/lib/constants/defaultExercises";
 import {
@@ -52,6 +54,7 @@ const EQUIPMENT_OPTIONS: { label: string; value: Equipment | "all" }[] = [
 export default function ExerciseLibraryPage() {
   const { exercises, addExercise, updateExercise, deleteExercise, toggleFavorite } =
     useExerciseStore();
+  const preferences = usePreferencesStore((s) => s.preferences);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedMuscle, setSelectedMuscle] = useState<MuscleGroup | "all">("all");
@@ -66,8 +69,10 @@ export default function ExerciseLibraryPage() {
   const [formMuscle, setFormMuscle] = useState<MuscleGroup>("chest");
   const [formTargetPart, setFormTargetPart] = useState("");
   const [formEquipment, setFormEquipment] = useState<Equipment>("barbell");
-  const [formRest, setFormRest] = useState(90);
-  const [formIncrement, setFormIncrement] = useState(2.5);
+  const [formRest, setFormRest] = useState<string>("");
+  const [formIncrement, setFormIncrement] = useState<string>("");
+  const [formMinReps, setFormMinReps] = useState<string>("");
+  const [formMaxReps, setFormMaxReps] = useState<string>("");
   const [formDescription, setFormDescription] = useState("");
 
   const filteredExercises = useMemo(() => {
@@ -94,8 +99,10 @@ export default function ExerciseLibraryPage() {
     setFormMuscle("chest");
     setFormTargetPart("");
     setFormEquipment("barbell");
-    setFormRest(90);
-    setFormIncrement(2.5);
+    setFormRest("");
+    setFormIncrement("");
+    setFormMinReps("");
+    setFormMaxReps("");
     setFormDescription("");
     setIsModalOpen(true);
   }
@@ -106,8 +113,26 @@ export default function ExerciseLibraryPage() {
     setFormMuscle(ex.primaryMuscleGroup);
     setFormTargetPart(ex.targetMusclePart || "");
     setFormEquipment(ex.equipment);
-    setFormRest(ex.defaultRestDuration);
-    setFormIncrement(ex.progressionIncrement);
+    setFormRest(
+      ex.defaultRestDuration !== null && ex.defaultRestDuration !== undefined
+        ? String(ex.defaultRestDuration)
+        : ""
+    );
+    setFormIncrement(
+      ex.progressionIncrement !== null && ex.progressionIncrement !== undefined
+        ? String(ex.progressionIncrement)
+        : ""
+    );
+    setFormMinReps(
+      ex.defaultMinReps !== null && ex.defaultMinReps !== undefined
+        ? String(ex.defaultMinReps)
+        : ""
+    );
+    setFormMaxReps(
+      ex.defaultMaxReps !== null && ex.defaultMaxReps !== undefined
+        ? String(ex.defaultMaxReps)
+        : ""
+    );
     setFormDescription(ex.description || "");
     setIsModalOpen(true);
   }
@@ -116,14 +141,21 @@ export default function ExerciseLibraryPage() {
     e.preventDefault();
     if (!formName.trim()) return;
 
+    const parsedRest = formRest.trim() !== "" ? Number(formRest) : null;
+    const parsedInc = formIncrement.trim() !== "" ? Number(formIncrement) : null;
+    const parsedMin = formMinReps.trim() !== "" ? Number(formMinReps) : null;
+    const parsedMax = formMaxReps.trim() !== "" ? Number(formMaxReps) : null;
+
     if (editingExercise) {
       updateExercise(editingExercise.id, {
         name: formName.trim(),
         primaryMuscleGroup: formMuscle,
         targetMusclePart: formTargetPart.trim() || null,
         equipment: formEquipment,
-        defaultRestDuration: Number(formRest),
-        progressionIncrement: Number(formIncrement),
+        defaultRestDuration: parsedRest,
+        progressionIncrement: parsedInc,
+        defaultMinReps: parsedMin,
+        defaultMaxReps: parsedMax,
         description: formDescription.trim(),
       });
     } else {
@@ -134,8 +166,10 @@ export default function ExerciseLibraryPage() {
         secondaryMuscleGroups: [],
         equipment: formEquipment,
         weightUnit: "kg",
-        defaultRestDuration: Number(formRest),
-        progressionIncrement: Number(formIncrement),
+        defaultRestDuration: parsedRest,
+        progressionIncrement: parsedInc,
+        defaultMinReps: parsedMin,
+        defaultMaxReps: parsedMax,
         description: formDescription.trim(),
         isFavorite: false,
       });
@@ -325,16 +359,24 @@ export default function ExerciseLibraryPage() {
               </div>
 
               <div className="mt-4 pt-3 border-t border-[#142746]/10 flex items-center justify-between text-xs text-[#142746]">
-                <div className="flex items-center gap-3 font-semibold">
-                  <span className="inline-flex items-center gap-1">
-                    <Timer className="w-3.5 h-3.5 text-[#8993A5]" />
-                    {exercise.defaultRestDuration}s
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <Zap className="w-3.5 h-3.5 text-[#142746]" />
-                    +{exercise.progressionIncrement}kg
-                  </span>
-                </div>
+                {(() => {
+                  const cfg = resolveExerciseConfig({ exercise, preferences });
+                  return (
+                    <div className="flex items-center gap-2.5 font-semibold flex-wrap">
+                      <span className="inline-flex items-center gap-1">
+                        <Timer className="w-3.5 h-3.5 text-[#8993A5]" />
+                        {cfg.restDuration}s
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <Zap className="w-3.5 h-3.5 text-[#142746]" />
+                        +{cfg.progressionIncrement}kg
+                      </span>
+                      <span className="text-[11px] text-[#8993A5]">
+                        {cfg.minReps}-{cfg.maxReps}r
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 <div className="flex items-center gap-1.5">
                   <button
@@ -466,35 +508,64 @@ export default function ExerciseLibraryPage() {
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-bold text-[#142746] mb-1.5">
-                  Rest Duration (seconds)
+                  Rest (sec)
                 </label>
                 <input
                   type="number"
                   min={15}
                   max={600}
-                  step={15}
+                  step={5}
                   value={formRest}
-                  onChange={(e) => setFormRest(Number(e.target.value))}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-sm font-bold focus:outline-none"
+                  onChange={(e) => setFormRest(e.target.value)}
+                  placeholder={`Global (${preferences.defaultRestDuration}s)`}
+                  className="w-full px-3 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-xs font-bold placeholder:text-[#8993A5] focus:outline-none"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-[#142746] mb-1.5">
-                  Increment Step (kg)
+                  Increment (kg)
                 </label>
                 <input
                   type="number"
-                  min={0.5}
+                  min={0}
                   max={20}
                   step={0.5}
                   value={formIncrement}
-                  onChange={(e) => setFormIncrement(Number(e.target.value))}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-sm font-bold focus:outline-none"
+                  onChange={(e) => setFormIncrement(e.target.value)}
+                  placeholder={`Global (+${preferences.defaultProgressionIncrement}kg)`}
+                  className="w-full px-3 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-xs font-bold placeholder:text-[#8993A5] focus:outline-none"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#142746] mb-1.5">
+                  Rep Range (Custom)
+                </label>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={formMinReps}
+                    onChange={(e) => setFormMinReps(e.target.value)}
+                    placeholder={String(preferences.defaultRepRangeMin)}
+                    className="w-full px-2 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-xs text-center font-bold placeholder:text-[#8993A5] focus:outline-none"
+                  />
+                  <span className="font-bold">-</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={formMaxReps}
+                    onChange={(e) => setFormMaxReps(e.target.value)}
+                    placeholder={String(preferences.defaultRepRangeMax)}
+                    className="w-full px-2 py-2.5 rounded-xl bg-white border-[1.5px] border-[#142746] text-[#142746] text-xs text-center font-bold placeholder:text-[#8993A5] focus:outline-none"
+                  />
+                </div>
               </div>
             </div>
 
