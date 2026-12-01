@@ -16,8 +16,8 @@ import {
 import { parseAndValidateBackup, RestoreSummary } from "@/lib/export/backupRestore";
 import { csvWorkoutRowSchema } from "@/lib/validation/schemas";
 import {
-  syncWorkoutPlanToSupabase,
-  syncCompletedSessionToSupabase,
+  syncWorkoutPlanFromBackup,
+  syncWorkoutSessionFromBackup,
   syncCustomExerciseToSupabase,
   syncWeightLogToSupabase,
   syncMeasurementToSupabase,
@@ -201,7 +201,7 @@ export default function SettingsPage() {
       for (const session of data.workouts) {
         if (existingSessionIds.has(session.id)) { totalWorkoutsSkipped++; continue; }
         addCompletedSession({ ...session, userId });
-        syncCompletedSessionToSupabase({ ...session, userId }).catch(() => {});
+        syncWorkoutSessionFromBackup({ ...session, userId }).catch(() => {});
         totalWorkoutsRestored++;
       }
 
@@ -211,7 +211,7 @@ export default function SettingsPage() {
         usePlanStore.setState((state) => ({
           plans: [{ ...plan, userId }, ...state.plans],
         }));
-        syncWorkoutPlanToSupabase({ ...plan, userId }).catch(() => {});
+        syncWorkoutPlanFromBackup({ ...plan, userId }).catch(() => {});
         totalPlansRestored++;
       }
 

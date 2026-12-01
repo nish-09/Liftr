@@ -387,6 +387,246 @@ export async function syncWorkoutSessionToSupabase(session: WorkoutSessionItem):
 
 export const syncCompletedSessionToSupabase = syncWorkoutSessionToSupabase;
 
+/**
+ * Backup-restore variant of syncWorkoutPlanToSupabase.
+ *
+ * Differences from the normal sync:
+ * - phase_id is always set to null (the backup plan's phaseId is a plain string
+ *   like "Bulking", not a UUID pointing to a row in training_phases, so passing
+ *   it via ensureUUID() generates a random UUID that causes an FK violation).
+ * - warmup_routine_id / mobility_routine_id are always null (routine rows from
+ *   the source account do not exist in the destination account).
+ * - plan_exercises are only inserted when the referenced exercise_id actually
+ *   exists in the exercises table; orphaned references are skipped rather than
+ *   failing the whole batch.
+ */
+export async function syncWorkoutPlanFromBackup(plan: WorkoutPlanItem): Promise<boolean> {
+  const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return false;
+
+  const planId = ensureUUID(plan.id);
+
+  // Upsert plan — strip all cross-account FK columns
+  const { error: planError } = await supabase
+    .from("workout_plans")
+    .upsert(
+      {
+        id: planId,
+        user_id: user.id,
+        name: plan.name,
+        description: plan.description || "",
+        phase_id: null,              // stripped — phaseId is a label, not a UUID FK
+        warmup_routine_id: null,     // stripped — routine doesn't exist cross-account
+        mobility_routine_id: null,   // stripped
+        is_active: plan.isActive,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "id" }
+    );
+
+  if (planError) {
+    console.error("[BackupRestore] Failed to sync workout_plan:", planError);
+    return false;
+  }
+
+  // Collect exercise IDs that actually exist in this account's exercises table
+  const allExerciseIds = plan.days.flatMap((d) => d.exercises.map((pe) => pe.exerciseId));
+  const uniqueExIds = [...new Set(allExerciseIds)].map(ensureUUID);
+
+  let validExerciseIds = new Set<string>(uniqueExIds);
+  if (uniqueExIds.length > 0) {
+    const { data: existingExRows } = await supabase
+      .from("exercises")
+      .select("id")
+      .in("id", uniqueExIds);
+    validExerciseIds = new Set((existingExRows ?? []).map((r: { id: string }) => r.id));
+  }
+
+  // Sync plan_days → plan_exercises
+  for (const day of plan.days) {
+    const dayId = ensureUUID(day.id);
+
+    const { error: dayError } = await supabase
+      .from("plan_days")
+      .upsert(
+        {
+          id: dayId,
+          plan_id: planId,
+          day_number: day.dayNumber,
+          name: day.name,
+          notes: day.notes || null,
+          warmup_routine_id: null,   // stripped
+          mobility_routine_id: null, // stripped
+        },
+        { onConflict: "id" }
+      );
+
+    if (dayError) {
+      console.error("[BackupRestore] Failed to sync plan_day:", dayError);
+      continue;
+    }
+
+    for (const pe of day.exercises) {
+      const exId = ensureUUID(pe.exerciseId);
+
+      // Skip plan exercise if the exercise doesn't exist in this account
+      if (!validExerciseIds.has(exId)) {
+        console.warn(`[BackupRestore] Skipping plan_exercise — exercise ${exId} not found in this account.`);
+        continue;
+      }
+
+      await supabase
+        .from("plan_exercises")
+        .upsert(
+          {
+            id: ensureUUID(pe.id),
+            plan_day_id: dayId,
+            exercise_id: exId,
+            order_in_day: pe.orderInDay,
+            target_sets: pe.targetSets || 3,
+            min_reps: pe.minReps || 8,
+            max_reps: pe.maxReps || 12,
+            default_weight: pe.defaultWeight || 0,
+            rest_duration: pe.restDuration || 90,
+            progression_increment: pe.progressionIncrement || 2.5,
+            progression_enabled: pe.progressionEnabled !== false,
+            notes: pe.notes || null,
+            set_type: pe.setType || "normal",
+            warmup_sets: pe.warmupSets || 0,
+            drop_sets: pe.dropSets || 0,
+            superset_group: pe.supersetGroup || null,
+          },
+          { onConflict: "id" }
+        );
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Backup-restore variant of syncWorkoutSessionToSupabase.
+ *
+ * Strips cross-account FK columns (phase_id, plan_id, plan_day_id,
+ * warmup_routine_id, mobility_routine_id) so an FK violation never
+ * prevents the core session + set log data from being saved.
+ */
+export async function syncWorkoutSessionFromBackup(session: WorkoutSessionItem): Promise<boolean> {
+  const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return false;
+
+  const sessionId = ensureUUID(session.id);
+  const dbStatus = session.status === "paused" ? "active" : (session.status || "completed");
+
+  // Upsert workout_session — strip all potentially-stale cross-account FKs
+  const { error: sessError } = await supabase
+    .from("workout_sessions")
+    .upsert(
+      {
+        id: sessionId,
+        user_id: user.id,
+        plan_id: null,               // stripped — may not exist in this account
+        plan_day_id: null,           // stripped
+        phase_id: null,              // stripped — phaseId is a label, not a FK UUID
+        name: session.name,
+        started_at: session.startedAt,
+        completed_at: session.completedAt || null,
+        duration_seconds: session.durationSeconds || 0,
+        is_paused: false,
+        accumulated_elapsed_ms: Math.max(0, Math.round(session.accumulatedElapsedMs ?? 0)),
+        current_segment_started_at: null,
+        paused_at: null,
+        status: dbStatus,
+        current_stage: session.currentStage || "main",
+        warmup_routine_id: null,     // stripped
+        mobility_routine_id: null,   // stripped
+        notes: session.notes || null,
+        total_volume: session.totalVolume || 0,
+        idempotency_key: session.idempotencyKey || `sess_${sessionId}`,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "id" }
+    );
+
+  if (sessError) {
+    console.error("[BackupRestore] Failed to sync workout_session:", sessError);
+    return false;
+  }
+
+  // Collect & validate exercise IDs
+  const allExerciseIds = session.exercises.map((e) => ensureUUID(e.exerciseId));
+  const uniqueExIds = [...new Set(allExerciseIds)];
+  let validExerciseIds = new Set<string>(uniqueExIds);
+  if (uniqueExIds.length > 0) {
+    const { data: existingExRows } = await supabase
+      .from("exercises")
+      .select("id")
+      .in("id", uniqueExIds);
+    validExerciseIds = new Set((existingExRows ?? []).map((r: { id: string }) => r.id));
+  }
+
+  // Upsert session_exercises & set_logs
+  for (const sessEx of session.exercises) {
+    const sessionExerciseId = ensureUUID(sessEx.id);
+    const exerciseId = ensureUUID(sessEx.exerciseId);
+
+    if (!validExerciseIds.has(exerciseId)) {
+      console.warn(`[BackupRestore] Skipping session_exercise — exercise ${exerciseId} not found.`);
+      continue;
+    }
+
+    const { error: seError } = await supabase.from("session_exercises").upsert(
+      {
+        id: sessionExerciseId,
+        session_id: sessionId,
+        exercise_id: exerciseId,
+        order_in_session: sessEx.orderInSession,
+        min_reps: sessEx.minReps ?? null,
+        max_reps: sessEx.maxReps ?? null,
+        rest_duration: sessEx.restDuration ?? null,
+        progression_increment: sessEx.progressionIncrement ?? null,
+        notes: sessEx.notes || null,
+        is_completed: sessEx.isCompleted || false,
+        superset_group: sessEx.supersetGroup || null,
+      },
+      { onConflict: "id" }
+    );
+
+    if (seError) {
+      console.error("[BackupRestore] Failed to sync session_exercise:", seError);
+      continue;
+    }
+
+    for (const setLog of sessEx.sets) {
+      await supabase.from("set_logs").upsert(
+        {
+          id: ensureUUID(setLog.id),
+          session_exercise_id: sessionExerciseId,
+          session_id: sessionId,
+          exercise_id: exerciseId,
+          user_id: user.id,
+          set_number: setLog.setNumber,
+          set_type: setLog.setType || "normal",
+          weight: setLog.weight || 0,
+          reps: setLog.reps || 0,
+          is_completed: setLog.isCompleted || false,
+          rpe: setLog.rpe || null,
+          notes: setLog.notes || null,
+        },
+        { onConflict: "id" }
+      );
+    }
+  }
+
+  return true;
+}
+
 export async function deleteWorkoutSessionFromSupabase(sessionId: string): Promise<void> {
   const supabase = createClient();
   const {
